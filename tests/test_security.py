@@ -130,8 +130,8 @@ def test_html_report_escapes_xss_payloads(tmp_path: Path) -> None:
 
 def test_order_rejects_bool_and_empty_agent() -> None:
     with pytest.raises(ValueError):
-        Order(1, "", Side.BID, 1000, 1)
+        Order(1, "", Side.BID, 1000, 1, 1)
     with pytest.raises(ValueError):
-        Order(1, "mm", Side.BID, 1000, True)  # type: ignore[arg-type]
+        Order(1, "mm", Side.BID, 1000, True, 1)  # type: ignore[arg-type]
     with pytest.raises(ValueError):
-        Order(1, "mm", Side.BID, True, 1)  # type: ignore[arg-type]
+        Order(1, "mm", Side.BID, True, 1, 1)  # type: ignore[arg-type]
