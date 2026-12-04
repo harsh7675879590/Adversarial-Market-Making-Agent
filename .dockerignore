@@ -1,0 +1,7 @@
+.venv
+.git
+.pytest_cache
+.hypothesis
+reports
+files (2)
+__pycache__

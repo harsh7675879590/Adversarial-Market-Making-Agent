@@ -1,11 +1,17 @@
-.PHONY: run test docker-build docker-run clean
+.PHONY: run test bench tune docker-build docker-run clean
 
 run:
-	uv run --frozen pytest
+	uv run --frozen pytest -v
 	uv run --frozen amm-eval
 
 test:
 	uv run --frozen pytest -v
+
+bench:
+	uv run --frozen amm-eval --episodes 12
+
+tune:
+	uv run --frozen python benchmarks/tune.py
 
 docker-build:
 	docker build -t yubi-amm:latest .

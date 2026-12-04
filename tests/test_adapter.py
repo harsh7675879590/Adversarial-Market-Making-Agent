@@ -56,12 +56,14 @@ def test_agent_runner_pulls_quotes_on_bad_feed_and_recovers() -> None:
     adapter = FakeAdapter(feed)
     runner = AgentRunner(adapter, AdversarialMarketMaker())
 
-    intents = [runner.step() for _ in range(5)]
+    intents = [runner.step() for _ in range(4)]
     assert intents[0].bid_ticks is not None and intents[0].ask_ticks is not None
     assert intents[1].bid_ticks is None and intents[1].ask_ticks is None and intents[1].reason == "bad_or_stale_feed"
     assert intents[2].bid_ticks is None and intents[2].ask_ticks is None
     assert intents[3].bid_ticks is None and intents[3].ask_ticks is None
     assert runner.bad_ticks == 3
-    # Recovery resets bad_ticks and resumes quoting safely.
-    assert intents[4].bid_ticks is not None and intents[4].ask_ticks is not None
+
+    # Step 5: valid recovery resets bad_ticks and resumes quoting safely.
+    recovered = runner.step()
+    assert recovered.bid_ticks is not None and recovered.ask_ticks is not None
     assert runner.bad_ticks == 0
