@@ -1,0 +1,10 @@
+[project]
+name = "yubi-mm"
+version = "1.0.0"
+requires-python = ">=3.12"
+dependencies = []   # runtime is pure standard library
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-q"

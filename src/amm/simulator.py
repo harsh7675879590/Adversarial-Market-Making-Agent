@@ -1,0 +1,340 @@
+"""Multi-episode simulation harness, metrics engine, and head-to-head tournament runner."""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+import math
+import time
+import zlib
+import numpy as np
+
+from amm.adversaries import AdversarialFlowEngine, PRESET_REGIMES, RegimeConfig, make_out_of_sample_regime
+from amm.lob import LimitOrderBook
+from amm.risk import RiskAuditStats, RiskGuard
+from amm.strategy import AdversarialMarketMaker, AvellanedaStoikovBaseline, NaiveSymmetricMarketMaker
+from amm.types import AgentConfig, Fill, MarketConfig, MarketMakerStrategy, Side, Trade
+
+
+@dataclass(frozen=True, slots=True)
+class AgentMetrics:
+    """Quantitative performance and safety invariant summary for one agent."""
+
+    agent_id: str
+    episodes: int
+    mean_pnl_ticks: float
+    std_pnl_ticks: float
+    sharpe_episode: float
+    mean_step_sharpe: float
+    mean_max_drawdown_ticks: float
+    worst_drawdown_ticks: float
+    max_abs_inventory: int
+    rms_inventory: float
+    total_volume: int
+    mean_adverse_markout_5: float
+    p50_latency_us: float
+    p95_latency_us: float
+    p99_latency_us: float
+    steps_per_sec: float
+    invariant_violations: int
+    stp_prevented: int
+    risk_stats: RiskAuditStats
+
+
+@dataclass(slots=True)
+class _EpisodeState:
+    strategy: MarketMakerStrategy
+    guard: RiskGuard
+    peak_equity: float = 0.0
+    max_drawdown: float = 0.0
+    max_abs_inv: int = 0
+    inv_sq_sum: float = 0.0
+    step_pnls: list[float] | None = None
+    prev_equity: float = 0.0
+    recent_fills: list[Fill] | None = None
+    pending_markouts: deque[tuple[int, Side, int, int]] | None = None
+    markout_sum: float = 0.0
+    markout_qty: int = 0
+    latencies_ns: list[int] | None = None
+    invariant_violations: int = 0
+
+    def __post_init__(self) -> None:
+        self.step_pnls = []
+        self.recent_fills = []
+        self.pending_markouts = deque()
+        self.latencies_ns = []
+
+
+def run_tournament_episode(
+    strategies: list[MarketMakerStrategy],
+    regime: RegimeConfig,
+    seed: int,
+    market_config: MarketConfig | None = None,
+    agent_config: AgentConfig | None = None,
+    check_invariants: bool = True,
+) -> dict[str, dict]:
+    """Run one deterministic episode with one or multiple competing MMs on a shared LOB."""
+    mcfg = market_config or MarketConfig()
+    acfg = agent_config or AgentConfig()
+    lob = LimitOrderBook(mcfg)
+    flow = AdversarialFlowEngine(regime, seed=seed, initial_mid_ticks=mcfg.initial_mid_ticks)
+
+    states: dict[str, _EpisodeState] = {}
+    for strat in strategies:
+        strat.reset()
+        guard = RiskGuard(
+            AgentConfig(
+                agent_id=strat.agent_id,
+                max_inventory=acfg.max_inventory,
+                base_order_qty=acfg.base_order_qty,
+                max_order_qty=acfg.max_order_qty,
+                max_drawdown_ticks=acfg.max_drawdown_ticks,
+                price_collar_ticks=acfg.price_collar_ticks,
+            )
+        )
+        states[strat.agent_id] = _EpisodeState(strategy=strat, guard=guard)
+
+    recent_trades: list[Trade] = []
+    # Seed initial outer book at t=0.
+    flow.replenish_outer_liquidity(lob, timestamp=0)
+
+    for t in range(1, regime.steps + 1):
+        flow.step_fundamental()
+        flow.replenish_outer_liquidity(lob, timestamp=t)
+
+        snap = lob.snapshot(timestamp=t)
+        mid_now = snap.mid_ticks or float(mcfg.initial_mid_ticks)
+        c2t = lob.cancelled_orders_count / float(max(1, lob.trade_count))
+
+        for strat in strategies:
+            aid = strat.agent_id
+            st = states[aid]
+            ledger = lob.get_ledger(aid)
+            eq = ledger.equity_ticks(mid_now)
+            st.peak_equity = max(st.peak_equity, eq)
+            dd = max(0.0, st.peak_equity - eq)
+            st.max_drawdown = max(st.max_drawdown, dd)
+
+            step_ret = eq - st.prev_equity
+            if t > 1:
+                st.step_pnls.append(step_ret)
+            st.prev_equity = eq
+
+            # Evaluate 5-step post-fill markouts for execution quality analytics.
+            while st.pending_markouts and st.pending_markouts[0][0] <= t:
+                _, m_side, m_px, m_qty = st.pending_markouts.popleft()
+                st.markout_sum += m_side.sign * (mid_now - m_px) * m_qty
+                st.markout_qty += m_qty
+
+            t0 = time.perf_counter_ns()
+            raw_intent = strat.on_step(
+                snapshot=snap,
+                recent_trades=tuple(recent_trades),
+                recent_fills=tuple(st.recent_fills),
+                inventory=ledger.inventory,
+                equity_ticks=eq,
+                drawdown_ticks=dd,
+                cancel_to_trade_ratio=c2t,
+            )
+            intent = st.guard.sanitize(
+                raw_intent,
+                inventory=ledger.inventory,
+                reference_mid_ticks=mid_now,
+                drawdown_ticks=dd,
+            )
+            t1 = time.perf_counter_ns()
+            st.latencies_ns.append(t1 - t0)
+            st.recent_fills.clear()
+
+            if intent.cancel_existing:
+                lob.cancel_agent_orders(aid)
+
+            # Invariant check on sanitized quote before submission.
+            if check_invariants:
+                if (
+                    intent.bid_ticks is not None
+                    and intent.ask_ticks is not None
+                    and intent.bid_ticks >= intent.ask_ticks
+                ):
+                    st.invariant_violations += 1
+                if ledger.inventory + intent.bid_qty > acfg.max_inventory:
+                    st.invariant_violations += 1
+                if ledger.inventory - intent.ask_qty < -acfg.max_inventory:
+                    st.invariant_violations += 1
+
+            step_trades: list[Trade] = []
+            if intent.bid_ticks is not None and intent.bid_qty > 0:
+                _, tr, fills = lob.submit_order(aid, Side.BID, intent.bid_qty, intent.bid_ticks, t)
+                step_trades.extend(tr)
+                _dispatch_fills(fills, states, t)
+            if intent.ask_ticks is not None and intent.ask_qty > 0:
+                _, tr, fills = lob.submit_order(aid, Side.ASK, intent.ask_qty, intent.ask_ticks, t)
+                step_trades.extend(tr)
+                _dispatch_fills(fills, states, t)
+
+        # Opposing adversarial agents interact with the updated book.
+        adv_trades = flow.step_adversaries(lob, timestamp=t)
+        recent_trades = adv_trades
+
+        # Post-step fill recording for trades created by adversaries against MM quotes.
+        for tr in adv_trades:
+            if tr.maker_id in states:
+                fee = tr.price_ticks * tr.qty * (mcfg.maker_fee_bps / 10_000.0)
+                maker_side = tr.aggressor_side.opposite
+                fill = Fill(
+                    timestamp=t,
+                    order_id=tr.maker_order_id,
+                    side=maker_side,
+                    price_ticks=tr.price_ticks,
+                    qty=tr.qty,
+                    is_maker=True,
+                    fee_ticks=fee,
+                )
+                st = states[tr.maker_id]
+                st.recent_fills.append(fill)
+                st.pending_markouts.append((t + 5, maker_side, tr.price_ticks, tr.qty))
+
+            if check_invariants and tr.maker_id == tr.taker_id:
+                if tr.maker_id in states:
+                    states[tr.maker_id].invariant_violations += 1
+
+        if check_invariants:
+            lob.assert_book_uncrossed()
+            for aid, st in states.items():
+                ledger = lob.get_ledger(aid)
+                inv = ledger.inventory
+                st.max_abs_inv = max(st.max_abs_inv, abs(inv))
+                st.inv_sq_sum += inv * inv
+                if abs(inv) > acfg.max_inventory:
+                    st.invariant_violations += 1
+                # Accounting identity invariant: Equity == Cash + Inv*Mark - Fees
+                mark = lob.mid_ticks()
+                expected_eq = ledger.cash_ticks + ledger.inventory * mark - ledger.fees_paid_ticks
+                if abs(ledger.equity_ticks(mark) - expected_eq) > 1e-9:
+                    st.invariant_violations += 1
+        else:
+            for aid, st in states.items():
+                inv = lob.get_ledger(aid).inventory
+                st.max_abs_inv = max(st.max_abs_inv, abs(inv))
+                st.inv_sq_sum += inv * inv
+
+    final_mark = lob.mid_ticks()
+    results: dict[str, dict] = {}
+    for aid, st in states.items():
+        ledger = lob.get_ledger(aid)
+        final_pnl = ledger.equity_ticks(final_mark)
+        step_arr = np.asarray(st.step_pnls, dtype=np.float64)
+        step_std = float(np.std(step_arr)) if len(step_arr) > 1 else 0.0
+        step_sharpe = (
+            float(np.mean(step_arr) / step_std * math.sqrt(regime.steps))
+            if step_std > 1e-12
+            else 0.0
+        )
+        results[aid] = {
+            "pnl_ticks": final_pnl,
+            "step_sharpe": step_sharpe,
+            "max_drawdown_ticks": st.max_drawdown,
+            "max_abs_inventory": st.max_abs_inv,
+            "rms_inventory": math.sqrt(st.inv_sq_sum / float(max(1, regime.steps))),
+            "volume": ledger.volume_traded,
+            "mean_markout_5": (st.markout_sum / st.markout_qty) if st.markout_qty > 0 else 0.0,
+            "latencies_ns": st.latencies_ns,
+            "invariant_violations": st.invariant_violations,
+            "stp_prevented": lob.stp_prevented_count,
+            "risk_stats": st.guard.stats,
+        }
+    return results
+
+
+def _dispatch_fills(fills_by_agent: dict[str, list[Fill]], states: dict[str, _EpisodeState], t: int) -> None:
+    for aid, flist in fills_by_agent.items():
+        st = states.get(aid)
+        if st is not None:
+            st.recent_fills.extend(flist)
+            for f in flist:
+                st.pending_markouts.append((t + 5, f.side, f.price_ticks, f.qty))
+
+
+def evaluate_suite(
+    regime_names: tuple[str, ...] = ("benign", "toxic_informed", "flash_crash", "spoofing"),
+    episodes_per_regime: int = 8,
+    base_seed: int = 42,
+    include_oos: bool = True,
+) -> dict[str, list[AgentMetrics]]:
+    """Evaluate Adversarial MM vs Pure A-S vs Naive MM across isolated & tournament suites."""
+    acfg = AgentConfig()
+    mcfg = MarketConfig()
+    output: dict[str, list[AgentMetrics]] = {}
+
+    regimes: list[RegimeConfig] = [PRESET_REGIMES[r] for r in regime_names]
+    if include_oos:
+        regimes.append(make_out_of_sample_regime(seed=base_seed + 999, steps=1200))
+
+    for regime in regimes:
+        ep_records: dict[str, list[dict]] = {}
+        t_start = time.perf_counter()
+
+        for ep in range(episodes_per_regime):
+            regime_salt = zlib.crc32(regime.name.encode("utf-8")) % 10_000
+            seed = base_seed + ep * 101 + regime_salt
+            # Compete head-to-head on the same shared order book for fair comparison.
+            strats: list[MarketMakerStrategy] = [
+                AdversarialMarketMaker(AgentConfig(agent_id="adversarial_mm")),
+                AvellanedaStoikovBaseline(AgentConfig(agent_id="pure_as_mm")),
+                NaiveSymmetricMarketMaker(agent_id="naive_mm"),
+            ]
+            res = run_tournament_episode(
+                strategies=strats,
+                regime=regime,
+                seed=seed,
+                market_config=mcfg,
+                agent_config=acfg,
+            )
+            for aid, rec in res.items():
+                ep_records.setdefault(aid, []).append(rec)
+
+        wall_s = max(1e-6, time.perf_counter() - t_start)
+        total_steps = episodes_per_regime * regime.steps
+        metrics_list: list[AgentMetrics] = []
+
+        for aid, recs in ep_records.items():
+            pnls = np.array([r["pnl_ticks"] for r in recs], dtype=np.float64)
+            dds = np.array([r["max_drawdown_ticks"] for r in recs], dtype=np.float64)
+            step_sharpes = np.array([r["step_sharpe"] for r in recs], dtype=np.float64)
+            all_lat_us = np.concatenate([np.array(r["latencies_ns"], dtype=np.float64) for r in recs]) / 1000.0
+
+            pnl_std = float(np.std(pnls, ddof=1)) if len(pnls) > 1 else 0.0
+            ep_sharpe = float(np.mean(pnls) / pnl_std) if pnl_std > 1e-12 else 0.0
+
+            agg_risk = RiskAuditStats(
+                inventory_clamps=sum(r["risk_stats"].inventory_clamps for r in recs),
+                crossed_quote_fixes=sum(r["risk_stats"].crossed_quote_fixes for r in recs),
+                collar_clamps=sum(r["risk_stats"].collar_clamps for r in recs),
+                kill_switch_activations=sum(r["risk_stats"].kill_switch_activations for r in recs),
+            )
+
+            metrics_list.append(
+                AgentMetrics(
+                    agent_id=aid,
+                    episodes=episodes_per_regime,
+                    mean_pnl_ticks=float(np.mean(pnls)),
+                    std_pnl_ticks=pnl_std,
+                    sharpe_episode=ep_sharpe,
+                    mean_step_sharpe=float(np.mean(step_sharpes)),
+                    mean_max_drawdown_ticks=float(np.mean(dds)),
+                    worst_drawdown_ticks=float(np.max(dds)),
+                    max_abs_inventory=max(r["max_abs_inventory"] for r in recs),
+                    rms_inventory=float(np.mean([r["rms_inventory"] for r in recs])),
+                    total_volume=sum(r["volume"] for r in recs),
+                    mean_adverse_markout_5=float(np.mean([r["mean_markout_5"] for r in recs])),
+                    p50_latency_us=float(np.percentile(all_lat_us, 50)),
+                    p95_latency_us=float(np.percentile(all_lat_us, 95)),
+                    p99_latency_us=float(np.percentile(all_lat_us, 99)),
+                    steps_per_sec=total_steps / wall_s,
+                    invariant_violations=sum(r["invariant_violations"] for r in recs),
+                    stp_prevented=sum(r["stp_prevented"] for r in recs),
+                    risk_stats=agg_risk,
+                )
+            )
+        output[regime.name] = metrics_list
+    return output
