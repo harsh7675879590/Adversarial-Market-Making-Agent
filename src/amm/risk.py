@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
+from typing import Any
 
 from amm.types import AgentConfig, QuoteIntent
 
@@ -14,7 +16,20 @@ class RiskAuditStats:
     inventory_clamps: int = 0
     crossed_quote_fixes: int = 0
     collar_clamps: int = 0
+    post_only_clamps: int = 0
+    invalid_price_drops: int = 0
     kill_switch_activations: int = 0
+
+
+def _sanitize_price(px: Any) -> int | None:
+    """Accept only finite positive numeric prices, returning int ticks or None."""
+    if px is None or isinstance(px, bool):
+        return None
+    if not isinstance(px, (int, float)):
+        return None
+    if not math.isfinite(px) or px < 1:
+        return None
+    return int(round(px))
 
 
 class RiskGuard:
@@ -35,26 +50,35 @@ class RiskGuard:
         inventory: int,
         reference_mid_ticks: float,
         drawdown_ticks: float,
+        best_bid: int | None = None,
+        best_ask: int | None = None,
     ) -> QuoteIntent:
-        """Enforce inventory bounds, non-crossed quotes, price collars, and drawdown halt."""
-        bid_ticks = intent.bid_ticks
-        ask_ticks = intent.ask_ticks
-        bid_qty = max(0, min(intent.bid_qty, self.config.max_order_qty))
-        ask_qty = max(0, min(intent.ask_qty, self.config.max_order_qty))
+        """Enforce inventory bounds, finite prices, collars, post-only, non-crossed quotes, and drawdown halt."""
+        raw_bid = intent.bid_ticks
+        raw_ask = intent.ask_ticks
+        bid_ticks = _sanitize_price(raw_bid)
+        ask_ticks = _sanitize_price(raw_ask)
+        if raw_bid is not None and bid_ticks is None:
+            self.stats.invalid_price_drops += 1
+        if raw_ask is not None and ask_ticks is None:
+            self.stats.invalid_price_drops += 1
+
+        bid_qty = max(0, min(int(intent.bid_qty), self.config.max_order_qty))
+        ask_qty = max(0, min(int(intent.ask_qty), self.config.max_order_qty))
         reason = intent.reason
 
-        if drawdown_ticks >= self.config.max_drawdown_ticks:
+        if math.isfinite(drawdown_ticks) and drawdown_ticks >= self.config.max_drawdown_ticks:
             self.kill_switch_tripped = True
 
         if self.kill_switch_tripped:
             self.stats.kill_switch_activations += 1
             reason = "risk_kill_switch"
-            # Only allow inventory-reducing passive quotes; block risk-increasing side.
-            if inventory > 0:
+            # Sticky halt: drop all quotes cleanly or allow strictly inventory-reducing passive unwind.
+            if inventory > 0 and ask_ticks is not None:
                 bid_ticks = None
                 bid_qty = 0
                 ask_qty = min(ask_qty or self.config.base_order_qty, abs(inventory), self.config.max_order_qty)
-            elif inventory < 0:
+            elif inventory < 0 and bid_ticks is not None:
                 ask_ticks = None
                 ask_qty = 0
                 bid_qty = min(bid_qty or self.config.base_order_qty, abs(inventory), self.config.max_order_qty)
@@ -80,34 +104,50 @@ class RiskGuard:
             ask_qty = headroom_short
             self.stats.inventory_clamps += 1
 
-        if bid_qty == 0:
-            bid_ticks = None
-        if ask_qty == 0:
-            ask_ticks = None
-
-        # Price collar and tick floor (>= 1 tick).
-        mid_int = max(2, int(round(reference_mid_ticks)))
+        # Price collar around reference mid: reject extreme fat-finger prices.
+        safe_mid = reference_mid_ticks if math.isfinite(reference_mid_ticks) and reference_mid_ticks >= 2 else 10_000.0
+        mid_int = max(2, int(round(safe_mid)))
         min_price = max(1, mid_int - self.config.price_collar_ticks)
         max_price = mid_int + self.config.price_collar_ticks
 
-        if bid_ticks is not None:
-            clamped_bid = max(min_price, min(max_price - 1, bid_ticks))
-            if clamped_bid != bid_ticks:
-                self.stats.collar_clamps += 1
-            bid_ticks = clamped_bid
+        if bid_ticks is not None and not (min_price <= bid_ticks <= max_price):
+            self.stats.collar_clamps += 1
+            bid_ticks = None
 
-        if ask_ticks is not None:
-            clamped_ask = max(min_price + 1, min(max_price, ask_ticks))
-            if clamped_ask != ask_ticks:
-                self.stats.collar_clamps += 1
-            ask_ticks = clamped_ask
+        if ask_ticks is not None and not (min_price <= ask_ticks <= max_price):
+            self.stats.collar_clamps += 1
+            ask_ticks = None
+
+        # Post-only enforcement against current best opposing touch.
+        if bid_ticks is not None and best_ask is not None and bid_ticks >= best_ask:
+            self.stats.post_only_clamps += 1
+            bid_ticks = max(1, best_ask - 1) if best_ask > 1 else None
+
+        if ask_ticks is not None and best_bid is not None and ask_ticks <= best_bid:
+            self.stats.post_only_clamps += 1
+            ask_ticks = best_bid + 1
+
+        if bid_ticks is None or bid_qty == 0:
+            bid_ticks = None
+            bid_qty = 0
+        if ask_ticks is None or ask_qty == 0:
+            ask_ticks = None
+            ask_qty = 0
 
         # Enforce strictly uncrossed two-sided quote: bid_ticks < ask_ticks.
         if bid_ticks is not None and ask_ticks is not None and bid_ticks >= ask_ticks:
             self.stats.crossed_quote_fixes += 1
             spread_center = (bid_ticks + ask_ticks) // 2
-            bid_ticks = max(1, spread_center)
-            ask_ticks = bid_ticks + 1
+            cand_bid = max(1, spread_center)
+            cand_ask = cand_bid + 1
+            if best_ask is not None and cand_bid >= best_ask:
+                cand_bid = None
+            if best_bid is not None and cand_ask <= best_bid:
+                cand_ask = best_bid + 1
+            bid_ticks = cand_bid
+            ask_ticks = cand_ask
+            if bid_ticks is None:
+                bid_qty = 0
 
         return QuoteIntent(
             bid_ticks=bid_ticks,

@@ -8,11 +8,11 @@ import json
 from pathlib import Path
 import time
 
-from amm.adversaries import PRESET_REGIMES, make_out_of_sample_regime
+from amm.adversaries import PRESET_REGIMES
 from amm.lob import LimitOrderBook
-from amm.simulator import AgentMetrics, evaluate_suite, run_tournament_episode
+from amm.simulator import EVAL_BASE_SEED, AgentMetrics, evaluate_suite
 from amm.strategy import AdversarialMarketMaker
-from amm.types import AgentConfig, MarketConfig
+from amm.types import AgentConfig, MarketConfig, Side
 
 
 def _render_html_report(
@@ -33,7 +33,7 @@ def _render_html_report(
                 f"<tr>"
                 f"<td>{regime}</td>"
                 f"<td><strong>{m.agent_id}</strong></td>"
-                f"<td>{m.mean_pnl_ticks:+.1f}</td>"
+                f"<td>{m.mean_pnl_ticks:+.1f} ± {m.ci95_pnl_ticks:.1f}</td>"
                 f"<td>{m.mean_step_sharpe:.2f}</td>"
                 f"<td>{m.mean_max_drawdown_ticks:.1f}</td>"
                 f"<td>{m.max_abs_inventory}</td>"
@@ -142,7 +142,14 @@ def _sample_trace(seed: int = 777) -> list[dict[str, float]]:
         c2t = lob.cancelled_orders_count / float(max(1, lob.trade_count))
 
         raw = strat.on_step(snap, tuple(recent_trades), tuple(recent_fills), ledger.inventory, eq, dd, c2t)
-        intent = guard.sanitize(raw, ledger.inventory, mid, dd)
+        intent = guard.sanitize(
+            raw,
+            ledger.inventory,
+            mid,
+            dd,
+            best_bid=snap.best_bid,
+            best_ask=snap.best_ask,
+        )
         recent_fills.clear()
         lob.cancel_agent_orders(strat.agent_id)
 
@@ -189,7 +196,7 @@ from amm.types import Side  # noqa: E402
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Adversarial Market-Making Agent Evaluator")
     parser.add_argument("--episodes", type=int, default=8, help="Episodes per market regime")
-    parser.add_argument("--seed", type=int, default=42, help="Deterministic RNG base seed")
+    parser.add_argument("--seed", type=int, default=EVAL_BASE_SEED, help="Deterministic eval base seed (disjoint from TUNE_SEEDS)")
     parser.add_argument("--report-dir", type=Path, default=Path("reports"), help="Directory for JSON/HTML artifacts")
     args = parser.parse_args(argv)
 
@@ -199,7 +206,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print("\n=== Adversarial Market-Making Agent: Benchmark & Tournament Results ===")
     header = (
-        f"{'Regime':<18} {'Agent':<16} {'MeanPnL':>9} {'StepShp':>8} "
+        f"{'Regime':<18} {'Agent':<16} {'MeanPnL±CI95':>16} {'StepShp':>8} "
         f"{'MaxDD':>8} {'Max|Q|':>7} {'Markout5':>9} {'p99(us)':>9} {'InvViol':>8}"
     )
     print(header)
@@ -212,8 +219,9 @@ def main(argv: list[str] | None = None) -> int:
         for m in metrics:
             total_violations += m.invariant_violations
             json_payload[regime].append(asdict(m))
+            pnl_ci = f"{m.mean_pnl_ticks:+.1f}±{m.ci95_pnl_ticks:.1f}"
             print(
-                f"{regime:<18} {m.agent_id:<16} {m.mean_pnl_ticks:>+9.1f} {m.mean_step_sharpe:>8.2f} "
+                f"{regime:<18} {m.agent_id:<16} {pnl_ci:>16} {m.mean_step_sharpe:>8.2f} "
                 f"{m.mean_max_drawdown_ticks:>8.1f} {m.max_abs_inventory:>7d} "
                 f"{m.mean_adverse_markout_5:>+9.2f} {m.p99_latency_us:>9.1f} {m.invariant_violations:>8d}"
             )

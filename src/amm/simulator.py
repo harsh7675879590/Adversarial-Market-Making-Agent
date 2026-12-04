@@ -16,6 +16,10 @@ from amm.strategy import AdversarialMarketMaker, AvellanedaStoikovBaseline, Naiv
 from amm.types import AgentConfig, Fill, MarketConfig, MarketMakerStrategy, Side, Trade
 
 
+TUNE_SEEDS: tuple[int, ...] = (0, 1, 2, 3, 4, 5)
+EVAL_BASE_SEED: int = 1000
+
+
 @dataclass(frozen=True, slots=True)
 class AgentMetrics:
     """Quantitative performance and safety invariant summary for one agent."""
@@ -24,6 +28,7 @@ class AgentMetrics:
     episodes: int
     mean_pnl_ticks: float
     std_pnl_ticks: float
+    ci95_pnl_ticks: float
     sharpe_episode: float
     mean_step_sharpe: float
     mean_max_drawdown_ticks: float
@@ -141,6 +146,8 @@ def run_tournament_episode(
                 inventory=ledger.inventory,
                 reference_mid_ticks=mid_now,
                 drawdown_ticks=dd,
+                best_bid=snap.best_bid,
+                best_ask=snap.best_ask,
             )
             t1 = time.perf_counter_ns()
             st.latencies_ns.append(t1 - t0)
@@ -200,6 +207,12 @@ def run_tournament_episode(
 
         if check_invariants:
             lob.assert_book_uncrossed()
+            # Zero-sum conservation across ALL market participants (cash & inventory).
+            total_inv = sum(lg.inventory for lg in lob._ledgers.values())
+            total_cash = sum(lg.cash_ticks for lg in lob._ledgers.values())
+            if total_inv != 0 or abs(total_cash) > 1e-6:
+                for st in states.values():
+                    st.invariant_violations += 1
             for aid, st in states.items():
                 ledger = lob.get_ledger(aid)
                 inv = ledger.inventory
@@ -258,13 +271,14 @@ def _dispatch_fills(fills_by_agent: dict[str, list[Fill]], states: dict[str, _Ep
 def evaluate_suite(
     regime_names: tuple[str, ...] = ("benign", "toxic_informed", "flash_crash", "spoofing"),
     episodes_per_regime: int = 8,
-    base_seed: int = 42,
+    base_seed: int = EVAL_BASE_SEED,
     include_oos: bool = True,
 ) -> dict[str, list[AgentMetrics]]:
     """Evaluate Adversarial MM vs Pure A-S vs Naive MM across isolated & tournament suites."""
     acfg = AgentConfig()
     mcfg = MarketConfig()
     output: dict[str, list[AgentMetrics]] = {}
+    eval_seeds_used: set[int] = set()
 
     regimes: list[RegimeConfig] = [PRESET_REGIMES[r] for r in regime_names]
     if include_oos:
@@ -277,6 +291,8 @@ def evaluate_suite(
         for ep in range(episodes_per_regime):
             regime_salt = zlib.crc32(regime.name.encode("utf-8")) % 10_000
             seed = base_seed + ep * 101 + regime_salt
+            eval_seeds_used.add(seed)
+            assert seed not in TUNE_SEEDS, f"Eval seed {seed} overlaps TUNE_SEEDS"
             # Compete head-to-head on the same shared order book for fair comparison.
             strats: list[MarketMakerStrategy] = [
                 AdversarialMarketMaker(AgentConfig(agent_id="adversarial_mm")),
@@ -304,12 +320,15 @@ def evaluate_suite(
             all_lat_us = np.concatenate([np.array(r["latencies_ns"], dtype=np.float64) for r in recs]) / 1000.0
 
             pnl_std = float(np.std(pnls, ddof=1)) if len(pnls) > 1 else 0.0
+            ci95 = 1.96 * pnl_std / math.sqrt(len(pnls)) if len(pnls) > 1 else 0.0
             ep_sharpe = float(np.mean(pnls) / pnl_std) if pnl_std > 1e-12 else 0.0
 
             agg_risk = RiskAuditStats(
                 inventory_clamps=sum(r["risk_stats"].inventory_clamps for r in recs),
                 crossed_quote_fixes=sum(r["risk_stats"].crossed_quote_fixes for r in recs),
                 collar_clamps=sum(r["risk_stats"].collar_clamps for r in recs),
+                post_only_clamps=sum(r["risk_stats"].post_only_clamps for r in recs),
+                invalid_price_drops=sum(r["risk_stats"].invalid_price_drops for r in recs),
                 kill_switch_activations=sum(r["risk_stats"].kill_switch_activations for r in recs),
             )
 
@@ -319,6 +338,7 @@ def evaluate_suite(
                     episodes=episodes_per_regime,
                     mean_pnl_ticks=float(np.mean(pnls)),
                     std_pnl_ticks=pnl_std,
+                    ci95_pnl_ticks=ci95,
                     sharpe_episode=ep_sharpe,
                     mean_step_sharpe=float(np.mean(step_sharpes)),
                     mean_max_drawdown_ticks=float(np.mean(dds)),
