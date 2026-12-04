@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+import math
 
 from amm.types import AgentConfig, Fill, L2Snapshot, Side, Trade
 
@@ -49,7 +50,7 @@ class ToxicityEstimator:
         self._bucket_sell: int = 0
         self._bucket_imbalances: deque[float] = deque(maxlen=self.config.vpin_window_buckets)
 
-        self._pending_markouts: deque[_PendingMarkout] = deque()
+        self._pending_markouts: deque[_PendingMarkout] = deque(maxlen=4096)
         self._adverse_markout_ewma: float = 0.0
 
     def update(
@@ -106,7 +107,8 @@ class ToxicityEstimator:
         self._ofi_ewma = (1.0 - alpha_o) * self._ofi_ewma + alpha_o * normalized_ofi
 
         vpin = self._current_vpin()
-        spoof_excess = max(0.0, cancel_to_trade_ratio - self.config.spoof_cancel_ratio_threshold)
+        safe_c2t = cancel_to_trade_ratio if math.isfinite(cancel_to_trade_ratio) and cancel_to_trade_ratio >= 0 else 0.0
+        spoof_excess = max(0.0, safe_c2t - self.config.spoof_cancel_ratio_threshold)
         spoof_dampening = 1.0 / (1.0 + 0.35 * spoof_excess)
 
         # Composite toxicity score in [0, 1+] combining VPIN and realized adverse markout.
@@ -152,23 +154,38 @@ class ToxicityEstimator:
         return ofi
 
     def _ingest_vpin_trade(self, aggressor_side: Side, qty: int) -> None:
+        if qty <= 0:
+            return
         bucket_cap = self.config.vpin_bucket_volume
         remaining = qty
-        while remaining > 0:
-            filled = self._bucket_buy + self._bucket_sell
-            space = bucket_cap - filled
-            take = min(remaining, space)
+        filled = self._bucket_buy + self._bucket_sell
+
+        # Complete the active partial bucket first.
+        if filled > 0:
+            take = min(remaining, bucket_cap - filled)
             if aggressor_side is Side.BID:
                 self._bucket_buy += take
             else:
                 self._bucket_sell += take
             remaining -= take
-
             if self._bucket_buy + self._bucket_sell >= bucket_cap:
                 imbalance = abs(self._bucket_buy - self._bucket_sell) / float(bucket_cap)
                 self._bucket_imbalances.append(imbalance)
                 self._bucket_buy = 0
                 self._bucket_sell = 0
+
+        # O(1) handling for arbitrary full-bucket bursts (prevents CPU DoS on huge qty).
+        if remaining >= bucket_cap:
+            full_buckets = remaining // bucket_cap
+            remaining %= bucket_cap
+            repeat = min(full_buckets, self.config.vpin_window_buckets)
+            self._bucket_imbalances.extend([1.0] * repeat)
+
+        if remaining > 0:
+            if aggressor_side is Side.BID:
+                self._bucket_buy += remaining
+            else:
+                self._bucket_sell += remaining
 
     def _current_vpin(self) -> float:
         if not self._bucket_imbalances:

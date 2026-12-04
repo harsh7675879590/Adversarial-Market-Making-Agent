@@ -306,6 +306,8 @@ class LimitOrderBook:
         agent_set = self._agent_orders.get(resting.agent_id)
         if agent_set is not None:
             agent_set.discard(order_id)
+            if not agent_set:
+                del self._agent_orders[resting.agent_id]
         if count_cancel:
             self.cancelled_orders_count += 1
 

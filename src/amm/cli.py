@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict
+import html
 import json
 from pathlib import Path
 import time
@@ -31,8 +32,8 @@ def _render_html_report(
             )
             rows_html.append(
                 f"<tr>"
-                f"<td>{regime}</td>"
-                f"<td><strong>{m.agent_id}</strong></td>"
+                f"<td>{html.escape(regime)}</td>"
+                f"<td><strong>{html.escape(m.agent_id)}</strong></td>"
                 f"<td>{m.mean_pnl_ticks:+.1f} ± {m.ci95_pnl_ticks:.1f}</td>"
                 f"<td>{m.mean_step_sharpe:.2f}</td>"
                 f"<td>{m.mean_max_drawdown_ticks:.1f}</td>"
@@ -43,8 +44,9 @@ def _render_html_report(
                 f"</tr>"
             )
 
-    trace_json = json.dumps(trace_rows)
-    html = f"""<!DOCTYPE html>
+    # Escape '</' so embedded JSON cannot break out of <script> context.
+    trace_json = json.dumps(trace_rows).replace("</", "<\\/")
+    html_doc = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
@@ -108,7 +110,7 @@ def _render_html_report(
 </body>
 </html>"""
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(html, encoding="utf-8")
+    out_path.write_text(html_doc, encoding="utf-8")
 
 
 def _sample_trace(seed: int = 777) -> list[dict[str, float]]:

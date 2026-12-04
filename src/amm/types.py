@@ -45,10 +45,16 @@ class Order:
     order_type: OrderType = OrderType.LIMIT
 
     def __post_init__(self) -> None:
-        if self.qty <= 0:
-            raise ValueError(f"Order qty must be positive, got {self.qty}")
-        if self.order_type is not OrderType.MARKET and self.price_ticks <= 0:
-            raise ValueError(f"Non-market order price_ticks must be > 0, got {self.price_ticks}")
+        if not self.agent_id:
+            raise ValueError("Order agent_id must be non-empty")
+        if isinstance(self.qty, bool) or not isinstance(self.qty, int) or self.qty <= 0:
+            raise ValueError(f"Order qty must be a positive int, got {self.qty!r}")
+        if self.order_type is not OrderType.MARKET and (
+            isinstance(self.price_ticks, bool)
+            or not isinstance(self.price_ticks, int)
+            or self.price_ticks <= 0
+        ):
+            raise ValueError(f"Non-market order price_ticks must be a positive int, got {self.price_ticks!r}")
 
 
 @dataclass(frozen=True, slots=True)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+import math
 from typing import Any
 
 from amm.risk import RiskGuard
@@ -17,6 +18,9 @@ from amm.types import (
     Side,
     Trade,
 )
+
+MAX_L2_LEVELS = 200
+MAX_EVENTS_PER_TICK = 10_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,71 +40,114 @@ class TournamentAdapter(ABC):
 
     @abstractmethod
     def poll(self) -> dict[str, Any] | None:
-        """Return raw market payload dict or None on timeout/disconnect.
-
-        Expected keys:
-          - ts (int): monotonically non-decreasing tick/timestamp
-          - best_bid (int | None), best_ask (int | None)
-          - bid_size (int), ask_size (int)
-          - inventory (int), cash (int | float)
-          - Optional: bids (list[[px, qty]]), asks (list[[px, qty]]),
-            last_trade_ticks (int | None), tick_size (float), lot_size (float),
-            tape (list[Trade]), my_fills (list[Fill]), cancel_to_trade_ratio (float)
-        """
+        """Return raw market payload dict or None on timeout/disconnect."""
 
     @abstractmethod
     def send_quotes(self, quotes: QuoteIntent) -> None:
         """Cancel/replace resting quotes. None bid/ask means cancel/pull that side."""
 
 
-def _valid_int_price(val: Any) -> bool:
-    return isinstance(val, int) and not isinstance(val, bool) and val > 0
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _valid_pos_int(val: Any) -> bool:
+    return _is_strict_int(val) and val > 0
+
+
+def _valid_finite_float(val: Any, *, min_val: float | None = None, positive: bool = False) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    if not math.isfinite(f):
+        return None
+    if positive and f <= 0.0:
+        return None
+    if min_val is not None and f < min_val:
+        return None
+    return f
+
+
+def _parse_l2_levels(raw_levels: Any) -> tuple[L2Level, ...] | None:
+    if not isinstance(raw_levels, (list, tuple)) or len(raw_levels) > MAX_L2_LEVELS:
+        return None
+    levels: list[L2Level] = []
+    for entry in raw_levels:
+        if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+            return None
+        p, q = entry
+        if not _valid_pos_int(p) or not _valid_pos_int(q):
+            return None
+        levels.append(L2Level(price_ticks=p, qty=q, order_count=1))
+    return tuple(levels)
 
 
 def parse_observation(raw: dict[str, Any] | None, *, last_ts: int | None = None) -> ParsedFeedTick | None:
-    """Strictly validate raw feed payloads. Returns None on malformed, crossed, or stale data."""
+    """Strictly validate raw feed payloads. Returns None on malformed, crossed, NaN, or stale data."""
     if not isinstance(raw, dict):
         return None
     try:
         ts = raw["ts"]
-        if not isinstance(ts, int) or isinstance(ts, bool) or ts < 0:
+        if not _is_strict_int(ts) or ts < 0:
             return None
         if last_ts is not None and ts < last_ts:
             return None
 
         bb = raw.get("best_bid")
         ba = raw.get("best_ask")
-        if bb is not None and not _valid_int_price(bb):
+        if bb is not None and not _valid_pos_int(bb):
             return None
-        if ba is not None and not _valid_int_price(ba):
+        if ba is not None and not _valid_pos_int(ba):
             return None
         if bb is not None and ba is not None and bb >= ba:
             return None
 
         inv = raw["inventory"]
-        if not isinstance(inv, int) or isinstance(inv, bool):
+        if not _is_strict_int(inv):
             return None
 
-        bid_size = int(raw.get("bid_size", 0))
-        ask_size = int(raw.get("ask_size", 0))
-        if bid_size < 0 or ask_size < 0:
+        bid_size = raw.get("bid_size", 0)
+        ask_size = raw.get("ask_size", 0)
+        if not _is_strict_int(bid_size) or bid_size < 0:
+            return None
+        if not _is_strict_int(ask_size) or ask_size < 0:
             return None
 
         bids_raw = raw.get("bids")
         asks_raw = raw.get("asks")
-        bids = (
-            tuple(L2Level(int(p), int(q), 1) for p, q in bids_raw)
-            if bids_raw is not None
-            else ((L2Level(bb, bid_size, 1),) if bb is not None else ())
-        )
-        asks = (
-            tuple(L2Level(int(p), int(q), 1) for p, q in asks_raw)
-            if asks_raw is not None
-            else ((L2Level(ba, ask_size, 1),) if ba is not None else ())
-        )
+        if bids_raw is not None:
+            bids = _parse_l2_levels(bids_raw)
+            if bids is None:
+                return None
+        else:
+            bids = (L2Level(bb, bid_size, 1),) if bb is not None else ()
+
+        if asks_raw is not None:
+            asks = _parse_l2_levels(asks_raw)
+            if asks is None:
+                return None
+        else:
+            asks = (L2Level(ba, ask_size, 1),) if ba is not None else ()
+
+        if bids and asks and bids[0].price_ticks >= asks[0].price_ticks:
+            return None
 
         last_trade = raw.get("last_trade_ticks")
-        if last_trade is not None and not _valid_int_price(last_trade):
+        if last_trade is not None and not _valid_pos_int(last_trade):
+            return None
+
+        tick_size = _valid_finite_float(raw.get("tick_size", 0.01), positive=True)
+        lot_size = _valid_finite_float(raw.get("lot_size", 1.0), positive=True)
+        cash = _valid_finite_float(raw.get("cash", 0.0))
+        c2t = _valid_finite_float(raw.get("cancel_to_trade_ratio", 0.0), min_val=0.0)
+        if tick_size is None or lot_size is None or cash is None or c2t is None:
+            return None
+
+        raw_tape = raw.get("tape", ())
+        raw_fills = raw.get("my_fills", ())
+        if not isinstance(raw_tape, (list, tuple)) or len(raw_tape) > MAX_EVENTS_PER_TICK:
+            return None
+        if not isinstance(raw_fills, (list, tuple)) or len(raw_fills) > MAX_EVENTS_PER_TICK:
             return None
 
         snapshot = L2Snapshot(
@@ -108,14 +155,12 @@ def parse_observation(raw: dict[str, Any] | None, *, last_ts: int | None = None)
             bids=bids,
             asks=asks,
             last_trade_ticks=last_trade,
-            tick_size=float(raw.get("tick_size", 0.01)),
-            lot_size=float(raw.get("lot_size", 1.0)),
+            tick_size=tick_size,
+            lot_size=lot_size,
         )
 
-        tape_items = tuple(_coerce_trade(t, ts) for t in raw.get("tape", ()))
-        fill_items = tuple(_coerce_fill(f, ts) for f in raw.get("my_fills", ()))
-        cash = float(raw.get("cash", 0.0))
-        c2t = max(0.0, float(raw.get("cancel_to_trade_ratio", 0.0)))
+        tape_items = tuple(_coerce_trade(t, ts) for t in raw_tape)
+        fill_items = tuple(_coerce_fill(f, ts) for f in raw_fills)
 
         return ParsedFeedTick(
             snapshot=snapshot,
@@ -131,14 +176,21 @@ def parse_observation(raw: dict[str, Any] | None, *, last_ts: int | None = None)
 
 def _coerce_trade(item: Any, default_ts: int) -> Trade:
     if isinstance(item, Trade):
+        if item.price_ticks <= 0 or item.qty <= 0:
+            raise ValueError("Invalid Trade bounds")
         return item
     side_val = item["side"]
     side = side_val if isinstance(side_val, Side) else Side(str(side_val).upper())
+    price = item["price_ticks"]
+    qty = item["qty"]
+    ts = item.get("ts", default_ts)
+    if not _valid_pos_int(price) or not _valid_pos_int(qty) or not _is_strict_int(ts) or ts < 0:
+        raise ValueError("Invalid Trade fields")
     return Trade(
         trade_id=int(item.get("trade_id", 0)),
-        timestamp=int(item.get("ts", default_ts)),
-        price_ticks=int(item["price_ticks"]),
-        qty=int(item["qty"]),
+        timestamp=ts,
+        price_ticks=price,
+        qty=qty,
         aggressor_side=side,
         maker_id=str(item.get("maker_id", "")),
         taker_id=str(item.get("taker_id", "")),
@@ -149,17 +201,25 @@ def _coerce_trade(item: Any, default_ts: int) -> Trade:
 
 def _coerce_fill(item: Any, default_ts: int) -> Fill:
     if isinstance(item, Fill):
+        if item.price_ticks <= 0 or item.qty <= 0 or not math.isfinite(item.fee_ticks):
+            raise ValueError("Invalid Fill bounds")
         return item
     side_val = item["side"]
     side = side_val if isinstance(side_val, Side) else Side(str(side_val).upper())
+    price = item["price_ticks"]
+    qty = item["qty"]
+    ts = item.get("ts", default_ts)
+    fee = _valid_finite_float(item.get("fee_ticks", 0.0))
+    if not _valid_pos_int(price) or not _valid_pos_int(qty) or not _is_strict_int(ts) or ts < 0 or fee is None:
+        raise ValueError("Invalid Fill fields")
     return Fill(
-        timestamp=int(item.get("ts", default_ts)),
+        timestamp=ts,
         order_id=int(item.get("order_id", 0)),
         side=side,
-        price_ticks=int(item["price_ticks"]),
-        qty=int(item["qty"]),
+        price_ticks=price,
+        qty=qty,
         is_maker=bool(item.get("is_maker", True)),
-        fee_ticks=float(item.get("fee_ticks", 0.0)),
+        fee_ticks=fee,
     )
 
 
@@ -181,21 +241,30 @@ class AgentRunner:
         self._last_mid: float | None = None
         self._peak_equity: float = 0.0
 
+    def _pull_all(self, reason: str) -> QuoteIntent:
+        pull = QuoteIntent(
+            bid_ticks=None,
+            bid_qty=0,
+            ask_ticks=None,
+            ask_qty=0,
+            cancel_existing=True,
+            reason=reason,
+        )
+        self.adapter.send_quotes(pull)
+        return pull
+
     def step(self) -> QuoteIntent:
-        """Poll one tick, validate strictly, pull quotes on bad data, else quote safely."""
-        parsed = parse_observation(self.adapter.poll(), last_ts=self._last_ts)
+        """Poll one tick, validate strictly, pull quotes on bad data or exceptions, else quote safely."""
+        try:
+            raw_payload = self.adapter.poll()
+        except Exception:
+            self.bad_ticks += 1
+            return self._pull_all("adapter_poll_error")
+
+        parsed = parse_observation(raw_payload, last_ts=self._last_ts)
         if parsed is None:
             self.bad_ticks += 1
-            pull = QuoteIntent(
-                bid_ticks=None,
-                bid_qty=0,
-                ask_ticks=None,
-                ask_qty=0,
-                cancel_existing=True,
-                reason="bad_or_stale_feed",
-            )
-            self.adapter.send_quotes(pull)
-            return pull
+            return self._pull_all("bad_or_stale_feed")
 
         self.bad_ticks = 0
         self._last_ts = parsed.snapshot.timestamp
@@ -207,15 +276,19 @@ class AgentRunner:
         self._peak_equity = max(self._peak_equity, equity)
         drawdown = max(0.0, self._peak_equity - equity)
 
-        raw_intent = self.strategy.on_step(
-            snapshot=parsed.snapshot,
-            recent_trades=parsed.recent_trades,
-            recent_fills=parsed.recent_fills,
-            inventory=parsed.inventory,
-            equity_ticks=equity,
-            drawdown_ticks=drawdown,
-            cancel_to_trade_ratio=parsed.cancel_to_trade_ratio,
-        )
+        try:
+            raw_intent = self.strategy.on_step(
+                snapshot=parsed.snapshot,
+                recent_trades=parsed.recent_trades,
+                recent_fills=parsed.recent_fills,
+                inventory=parsed.inventory,
+                equity_ticks=equity,
+                drawdown_ticks=drawdown,
+                cancel_to_trade_ratio=parsed.cancel_to_trade_ratio,
+            )
+        except Exception:
+            return self._pull_all("strategy_exception")
+
         safe_intent = self.guard.sanitize(
             raw_intent,
             inventory=parsed.inventory,

@@ -32,6 +32,17 @@ def _sanitize_price(px: Any) -> int | None:
     return int(round(px))
 
 
+def _sanitize_qty(qty: Any, max_qty: int) -> int:
+    """Accept only finite numeric quantities, safely clamping non-finite or bad values to 0."""
+    if qty is None or isinstance(qty, bool):
+        return 0
+    if not isinstance(qty, (int, float)):
+        return 0
+    if not math.isfinite(qty) or qty <= 0:
+        return 0
+    return min(int(qty), max_qty)
+
+
 class RiskGuard:
     """Validates and sanitizes any QuoteIntent before orders enter the matching engine."""
 
@@ -63,8 +74,8 @@ class RiskGuard:
         if raw_ask is not None and ask_ticks is None:
             self.stats.invalid_price_drops += 1
 
-        bid_qty = max(0, min(int(intent.bid_qty), self.config.max_order_qty))
-        ask_qty = max(0, min(int(intent.ask_qty), self.config.max_order_qty))
+        bid_qty = _sanitize_qty(intent.bid_qty, self.config.max_order_qty)
+        ask_qty = _sanitize_qty(intent.ask_qty, self.config.max_order_qty)
         reason = intent.reason
 
         if math.isfinite(drawdown_ticks) and drawdown_ticks >= self.config.max_drawdown_ticks:
@@ -146,8 +157,21 @@ class RiskGuard:
                 cand_ask = best_bid + 1
             bid_ticks = cand_bid
             ask_ticks = cand_ask
-            if bid_ticks is None:
-                bid_qty = 0
+
+        # Final collar check: post-only/uncross adjustments must never breach price collar.
+        if bid_ticks is not None and not (min_price <= bid_ticks <= max_price):
+            self.stats.collar_clamps += 1
+            bid_ticks = None
+        if ask_ticks is not None and not (min_price <= ask_ticks <= max_price):
+            self.stats.collar_clamps += 1
+            ask_ticks = None
+
+        if bid_ticks is None or bid_qty == 0:
+            bid_ticks = None
+            bid_qty = 0
+        if ask_ticks is None or ask_qty == 0:
+            ask_ticks = None
+            ask_qty = 0
 
         return QuoteIntent(
             bid_ticks=bid_ticks,
