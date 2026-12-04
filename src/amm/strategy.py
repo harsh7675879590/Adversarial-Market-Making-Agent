@@ -68,7 +68,7 @@ class AdversarialMarketMaker:
         as_half_spread = 0.5 * gamma_eff * sigma_sq * tau + (1.0 / gamma_eff) * math.log(1.0 + gamma_eff / kappa)
 
         # Toxicity spread penalty + asymmetric defense against directional informed flow.
-        toxicity_penalty = self.config.toxicity_spread_coeff * max(0.0, sig.composite_toxicity - 0.25)
+        toxicity_penalty = self.config.toxicity_spread_coeff * max(0.0, sig.composite_toxicity - 0.38)
         markout_penalty = 0.85 * sig.adverse_markout_ticks
 
         base_half_spread = max(
@@ -243,6 +243,12 @@ class AvellanedaStoikovBaseline:
         )
         bid_ticks = max(1, int(math.floor(reservation - half_spread)))
         ask_ticks = max(bid_ticks + 1, int(math.ceil(reservation + half_spread)))
+        if snapshot.best_ask is not None and bid_ticks >= snapshot.best_ask:
+            bid_ticks = max(1, snapshot.best_ask - 1)
+        if snapshot.best_bid is not None and ask_ticks <= snapshot.best_bid:
+            ask_ticks = snapshot.best_bid + 1
+        if bid_ticks >= ask_ticks:
+            ask_ticks = bid_ticks + 1
         return QuoteIntent(
             bid_ticks=bid_ticks,
             bid_qty=self.config.base_order_qty,
