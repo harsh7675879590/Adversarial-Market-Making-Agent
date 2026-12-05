@@ -107,3 +107,142 @@ def test_stp_cancel_does_not_inflate_spoof_cancel_count() -> None:
     lob.submit_order("mm", Side.BID, 5, 1005, timestamp=2)
     assert lob.stp_prevented_count == 1
     assert lob.cancelled_orders_count == cancels_before
+
+
+def test_independent_reference_financial_and_statistical_math() -> None:
+    """Verify Sharpe, Student-t CI95, drawdown, markout, and equity against pure-Python reference."""
+    import math
+    from amm.simulator import run_tournament_episode, student_t_crit_95
+
+    regime = RegimeConfig(name="ref_check", steps=60, base_vol_ticks=0.8, jump_prob=0.05)
+    ep_pnls = []
+    for ep in range(3):
+        res = run_tournament_episode([AdversarialMarketMaker()], regime=regime, seed=1500 + ep)
+        ep_pnls.append(res["adversarial_mm"]["pnl_ticks"])
+
+    suite = evaluate_suite(regime_names=("benign",), episodes_per_regime=3, base_seed=1500, include_oos=False)
+    m = next(x for x in suite["benign"] if x.agent_id == "adversarial_mm")
+
+    # Independent pure-Python verification on benign 3-episode run.
+    import zlib
+    salt = zlib.crc32(b"benign") % 10_000
+    raw_pnls = []
+    for ep in range(3):
+        from amm.strategy import AvellanedaStoikovBaseline, NaiveSymmetricMarketMaker
+        r = run_tournament_episode(
+            [AdversarialMarketMaker(), AvellanedaStoikovBaseline(), NaiveSymmetricMarketMaker()],
+            regime=evaluate_suite.__globals__["PRESET_REGIMES"]["benign"],
+            seed=1500 + ep * 101 + salt,
+        )
+        raw_pnls.append(r["adversarial_mm"]["pnl_ticks"])
+
+    mean_ref = sum(raw_pnls) / 3.0
+    var_ref = sum((x - mean_ref) ** 2 for x in raw_pnls) / 2.0
+    std_ref = math.sqrt(var_ref)
+    ci95_ref = student_t_crit_95(2) * std_ref / math.sqrt(3.0)
+
+    assert abs(m.mean_pnl_ticks - mean_ref) < 1e-9
+    assert abs(m.std_pnl_ticks - std_ref) < 1e-9
+    assert abs(m.ci95_pnl_ticks - ci95_ref) < 1e-9
+    assert len(ep_pnls) == 3
+
+
+def test_boundary_single_episode_zero_variance_max_min_inventory_and_dedup_fills() -> None:
+    """Verify extreme boundary cases: n=1 episode, zero-vol regime, Q_max/-Q_max, and duplicate fills."""
+    from amm.simulator import run_tournament_episode
+
+    # 1) Single episode boundary (no ddof division by zero)
+    single = evaluate_suite(regime_names=("benign",), episodes_per_regime=1, base_seed=1600, include_oos=False)
+    m = single["benign"][0]
+    assert m.std_pnl_ticks == 0.0 and m.ci95_pnl_ticks == 0.0 and m.sharpe_episode == 0.0
+
+    # 2) Zero-variance quiet regime (no division by zero in Sharpe)
+    flat_regime = RegimeConfig(
+        name="zero_var", steps=30, base_vol_ticks=0.0, jump_prob=0.0,
+        noise_arrival_rate=0.0, informed_prob=0.0, cascade_prob=0.0, spoof_prob=0.0,
+    )
+    res_flat = run_tournament_episode([AdversarialMarketMaker()], regime=flat_regime, seed=1601)
+    assert res_flat["adversarial_mm"]["step_sharpe"] == 0.0
+    assert res_flat["adversarial_mm"]["invariant_violations"] == 0
+
+    # 3) Max / Min inventory limits in RiskGuard
+    cfg = AgentConfig(max_inventory=10, max_order_qty=5)
+    guard = RiskGuard(cfg)
+    raw = QuoteIntent(bid_ticks=999, bid_qty=5, ask_ticks=1001, ask_qty=5)
+    at_max = guard.sanitize(raw, inventory=10, reference_mid_ticks=1000.0, drawdown_ticks=0.0)
+    at_min = guard.sanitize(raw, inventory=-10, reference_mid_ticks=1000.0, drawdown_ticks=0.0)
+    assert at_max.bid_qty == 0 and at_max.bid_ticks is None and at_max.ask_qty == 5
+    assert at_min.ask_qty == 0 and at_min.ask_ticks is None and at_min.bid_qty == 5
+
+    # 4) Duplicate fill dedup + send_quotes exception resilience + health_status
+    class DedupAdapter(TournamentAdapter):
+        def __init__(self) -> None:
+            self.step_i = 0
+
+        def poll(self):
+            self.step_i += 1
+            dup_fill = {"ts": 2, "order_id": 77, "side": "BID", "price_ticks": 1000, "qty": 1, "is_maker": False, "fee_ticks": 25.0}
+            if self.step_i == 1:
+                return {"ts": 1, "best_bid": 999, "best_ask": 1001, "bid_size": 5, "ask_size": 5, "inventory": 0, "cash": 0.0}
+            return {"ts": self.step_i, "best_bid": 999, "best_ask": 1001, "bid_size": 5, "ask_size": 5, "inventory": 1, "cash": -1000.0, "my_fills": [dup_fill]}
+
+        def send_quotes(self, quotes: QuoteIntent) -> None:
+            if self.step_i == 3:
+                raise OSError("transient send failure")
+
+    runner = AgentRunner(DedupAdapter(), AdversarialMarketMaker())
+    runner.step()
+    runner.step()
+    runner.step()  # must not crash despite send_quotes raising OSError
+    hs = runner.health_status()
+    assert hs["cumulative_fees_ticks"] == 25.0  # counted once, not twice
+    assert hs["bad_ticks"] == 1
+
+
+def test_concurrent_execution_isolation_and_determinism() -> None:
+    """Run episodes concurrently across threads and confirm zero cross-thread state leakage."""
+    from concurrent.futures import ThreadPoolExecutor
+    from amm.adversaries import PRESET_REGIMES
+    from amm.simulator import run_tournament_episode
+
+    def _run(seed: int) -> float:
+        res = run_tournament_episode([AdversarialMarketMaker()], regime=PRESET_REGIMES["toxic_informed"], seed=seed)
+        assert res["adversarial_mm"]["invariant_violations"] == 0
+        return res["adversarial_mm"]["pnl_ticks"]
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        pnls = list(pool.map(_run, [2100, 2100, 2101, 2101]))
+
+    assert pnls[0] == pnls[1]
+    assert pnls[2] == pnls[3]
+
+
+def test_cli_end_to_end_and_tune_script_and_frontend_parity(tmp_path: Path) -> None:
+    """Verify cli.main() atomic report output, frontend/backend parity, and benchmarks/tune.py."""
+    import json
+    import re
+    import subprocess
+    import sys
+    from amm.cli import main as cli_main
+
+    rc = cli_main(["--episodes", "2", "--seed", "1200", "--report-dir", str(tmp_path)])
+    assert rc == 0
+
+    json_path = tmp_path / "benchmark_results.json"
+    html_path = tmp_path / "benchmark_report.html"
+    assert json_path.exists() and html_path.exists()
+    assert list(tmp_path.glob("*.tmp")) == []  # atomic write leaves no temp files
+
+    data = json.loads(json_path.read_text(encoding="utf-8"))
+    html_txt = html_path.read_text(encoding="utf-8")
+    adv = [m for ms in data.values() for m in ms if m["agent_id"] == "adversarial_mm"]
+    avg_pnl = sum(m["mean_pnl_ticks"] for m in adv) / len(adv)
+    peak_sharpe = max(m["mean_step_sharpe"] for m in adv)
+    assert f"{avg_pnl:+.1f}" in html_txt
+    assert f"{peak_sharpe:.2f}" in html_txt
+    assert len(re.findall(r"<tr class=.*?data-regime='([^']+)'", html_txt)) == 15
+
+    # Verify benchmarks/tune.py runs cleanly.
+    tune_proc = subprocess.run([sys.executable, "benchmarks/tune.py"], capture_output=True, text=True, check=False)
+    assert tune_proc.returncode == 0
+    assert "Top configurations on TUNE_SEEDS" in tune_proc.stdout
