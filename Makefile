@@ -1,11 +1,15 @@
-.PHONY: run test bench tune docker-build docker-run clean
+.PHONY: run test health bench tune docker-build docker-run clean
 
 run:
 	uv run --frozen pytest -v
+	uv run --frozen amm-eval --health-check
 	uv run --frozen amm-eval
 
 test:
 	uv run --frozen pytest -v
+
+health:
+	uv run --frozen amm-eval --health-check
 
 bench:
 	uv run --frozen amm-eval --episodes 12

@@ -21,4 +21,4 @@ RUN uv sync --frozen --no-cache --no-editable \
 
 USER appuser
 
-CMD ["sh", "-c", "pytest -v && amm-eval"]
+CMD ["sh", "-c", "pytest -v && amm-eval --health-check && amm-eval"]

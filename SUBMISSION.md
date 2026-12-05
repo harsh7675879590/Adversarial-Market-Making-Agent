@@ -41,22 +41,22 @@ Directional toxicity widens only the threatened side, keeping the unwinding side
 - **Zero Self-Trades & Zero-Sum:** Cancel-resting STP (`stp_enabled=True`); total inventory (`∑q_i=0`) and cash (`∑cash_i=0`) conserve across participants.
 - **Fail-Safe Feed & Kill-Switch:** Sticky drawdown halt (`350` ticks); malformed, crossed, or stale feeds pull all quotes.
 
-31 `pytest` and `hypothesis` tests verify random order streams, `NaN`/`inf` fuzzing, `_EvilStrategy` containment, bad API feeds, independent math, concurrency, XSS escaping, and deterministic replay.
+35 `pytest` and `hypothesis` tests verify random order streams, `NaN`/`inf` fuzzing, `_EvilStrategy` containment, bad API feeds, independent math, concurrency, XSS escaping, and deterministic replay.
 
 ## 6. Empirical Benchmarks & Performance Metrics
 Head-to-head tournament on disjoint `EVAL_BASE_SEED=1000` (8 episodes/regime, 1,200 steps/episode, Python 3.12.4, maker rebate `-0.5 bps`, taker fee `2.0 bps`; `benchmarks/tune.py` uses `TUNE_SEEDS 0..5` only):
 
 | Regime | Agent | Mean PnL ± 95% CI | Step Sharpe | Max DD | Max\|Q\| | p99 | Viol |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `benign` | `adversarial_mm` | **+1467.6±753.2** | **8.05** | **105.3** | 13 | 64.7us | 0 |
-| `benign` | `pure_as` / `naive` | +78.0 / +615.6 | -0.10 / 1.03 | 375 / 685 | 14 / 40 | 17 / 14us | 0 |
-| `toxic_informed` | `adversarial_mm` | **+169.4±102.2** | **0.86** | **156.7** | 7 | 62.3us | 0 |
-| `toxic_informed` | `pure_as` / `naive` | -339.2 / -275.8 | -3.56 / -0.63 | 363 / 730 | 7 / 40 | 19 / 12us | 0 |
-| `flash_crash` | `adversarial_mm` | **+186.5±169.3** | **1.20** | **97.6** | 8 | 60.0us | 0 |
-| `spoofing` | `adversarial_mm` | **+543.1±240.1** | **2.65** | **142.2** | 10 | 58.9us | 0 |
-| `oos_stress_1999` | `adversarial_mm` | **+330.0±119.8** | **1.98** | **117.0** | 8 | 67.0us | 0 |
+| `benign` | `adversarial_mm` | **+1467.6±753.2** | **8.05** | **105.3** | 13 | 75.1us | 0 |
+| `benign` | `pure_as` / `naive` | +78.0 / +615.6 | -0.10 / 1.03 | 375 / 685 | 14 / 40 | 20.5 / 15.1us | 0 |
+| `toxic_informed` | `adversarial_mm` | **+169.4±102.2** | **0.86** | **157.0** | 7 | 62.8us | 0 |
+| `toxic_informed` | `pure_as` / `naive` | -339.2 / -275.8 | -3.56 / -0.63 | 363 / 730 | 7 / 40 | 17.0 / 11.3us | 0 |
+| `flash_crash` | `adversarial_mm` | **+186.5±169.3** | **1.20** | **97.6** | 8 | 67.3us | 0 |
+| `spoofing` | `adversarial_mm` | **+543.1±240.1** | **2.65** | **142.2** | 10 | 141.5us | 0 |
+| `oos_stress_1999` | `adversarial_mm` | **+330.0±119.8** | **1.98** | **117.0** | 8 | 58.3us | 0 |
 
-Across 40 episodes (`5.96s`), `adversarial_mm` logged `0` invariant violations. Under `spoofing`, `naive_mm` took higher variance (`+1218.0±1295.7`, DD `458.4`), while `adversarial_mm` led on Sharpe (`2.65` vs `2.17`).
+Across 40 episodes (`6.48s`), `adversarial_mm` logged `0` invariant violations. Under `spoofing`, `naive_mm` took higher variance (`+1218.0±1295.7`, DD `458.4`), while `adversarial_mm` led on Sharpe (`2.65` vs `2.17`).
 
 ## 7. Trade-Off Analysis & Scalability Limits
 Pure Python 3.12 trades ~5x speed for modularity and `uv` reproducibility. At **10x scale** (100k+ msgs/sec), the GIL, `bisect` updates, and per-step `L2Snapshot` allocations bottleneck throughput. **Remediation:** Port `LimitOrderBook` and `ToxicityEstimator` to Rust/PyO3 with ring buffers and zero-copy views.

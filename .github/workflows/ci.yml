@@ -24,4 +24,5 @@ jobs:
           enable-cache: true
       - run: uv sync --frozen
       - run: uv run --frozen pytest -v
+      - run: uv run --frozen amm-eval --health-check
       - run: uv run --frozen amm-eval
