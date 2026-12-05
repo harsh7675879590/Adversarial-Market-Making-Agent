@@ -460,12 +460,11 @@ def _render_html_report(
       gap: 8px;
     }}
     .obs-row {{
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: space-between;
+      display: grid;
+      grid-template-columns: 128px minmax(0, 1fr);
       align-items: baseline;
-      gap: 8px;
-      padding: 8px 12px;
+      gap: 12px;
+      padding: 9px 12px;
       background: var(--muted-bg);
       border: 1px solid var(--border);
       border-radius: 8px;
@@ -479,7 +478,8 @@ def _render_html_report(
     .obs-val {{
       color: var(--text-secondary);
       font-variant-numeric: tabular-nums;
-      text-align: right;
+      text-align: left;
+      line-height: 1.45;
     }}
     .insight-list {{
       margin: 0;
@@ -688,6 +688,7 @@ def _render_html_report(
     @media (max-width: 640px) {{
       body {{ padding: 16px 12px 40px; }}
       .kpi-grid {{ grid-template-columns: 1fr; }}
+      .obs-row {{ grid-template-columns: 1fr; gap: 4px; }}
       .card {{ padding: 16px; }}
     }}
   </style>

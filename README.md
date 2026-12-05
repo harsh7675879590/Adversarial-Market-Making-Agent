@@ -92,7 +92,7 @@ docker build -t yubi-amm:latest .; if ($?) { docker run --rm -v "${PWD}/reports:
 ### CLI Options & Outputs
 `amm-eval` finishes in under 20 seconds and accepts `--episodes` (default `8`), `--seed` (default `1000`), and `--report-dir` (default `reports`). Outputs:
 - `reports/benchmark_results.json` — per-regime quantitative metrics and risk audit counters
-- `reports/benchmark_report.html` — self-contained HTML tear-sheet (summary bar, filterable benchmark table, and stacked VPIN/inventory trace)
+- `reports/benchmark_report.html` — self-contained HTML dashboard (KPI cards, key findings, filterable benchmark table, JSON export, and dual VPIN/inventory plots)
 
 ## Connecting a Live Tournament Feed
 

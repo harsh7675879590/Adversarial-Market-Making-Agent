@@ -1,8 +1,8 @@
-**Submission Header:** Problem 3 – Adversarial Market-Making Agent  
-**Candidate Name:** Harshit Gupta  
-**Institution & Roll Identifier:** VIT Bhopal University | 23BAI10803
-**GitHub Repository Link:** https://github.com/harsh7675879590/Adversarial-Market-Making-Agent  
-**Target Commit Hash:** [Exact 7-to-40 character SHA]  
+- **Submission Header:** Problem 3 – Adversarial Market-Making Agent
+- **Candidate Name:** Harshit Gupta
+- **Institution & Roll Identifier:** VIT Bhopal University | 23BAI10803
+- **GitHub Repository Link:** https://github.com/harsh7675879590/Adversarial-Market-Making-Agent
+- **Target Commit Hash:** [Exact 7-to-40 character SHA]
 
 ## 1. Problem Definition
 A market maker earns the spread from uninformed order flow but loses to adverse selection when informed snipers, momentum sweepers, and spoofers pick off stale quotes ahead of price moves. The goal is an automated quoting engine that maintains risk-adjusted profitability under toxic flow, enforces hard safety invariants, and generalizes to unseen market regimes.
@@ -29,7 +29,7 @@ Directional toxicity widens only the threatened side, keeping the inventory-unwi
 
 ## 5. Invariants, Concurrency & Edge Conditions
 `RiskGuard`, `LimitOrderBook`, and `AgentRunner` enforce:
-- **Inventory Caps:** $|q_t + \text{bid\_qty}| \le Q_{\max}$ and $|q_t - \text{ask\_qty}| \le Q_{\max}$ (`Q_max=40`).
+- **Inventory Caps:** $|q_t + q_{\text{bid}}| \le Q_{\max}$ and $|q_t - q_{\text{ask}}| \le Q_{\max}$ (`Q_max=40`).
 - **Quote Safety:** Drops `NaN`/`inf`/bool/fat-finger values; enforces `bid < ask` and post-only touch bounds.
 - **Zero Self-Trades & Zero-Sum:** Cancel-resting STP (`stp_enabled=True`); $\sum q_i = 0$ and $\sum \text{cash}_i = 0$ across all participants.
 - **Fail-Safe Feed & Kill-Switch:** Sticky drawdown halt (`350` ticks); malformed, crossed, or stale feeds pull all quotes immediately.
