@@ -25,41 +25,40 @@ def _render_html_report(
     seed: int = EVAL_BASE_SEED,
     episodes: int = 8,
 ) -> None:
-    """Write a self-contained HTML dashboard with PnL/VPIN/Inventory visualizations."""
+    """Write a clean, tear-sheet style HTML benchmark report."""
     rows_html: list[str] = []
-    regime_pills: list[str] = ["<button class='pill active' data-filter='all'>All regimes</button>"]
+    tab_buttons: list[str] = ["<button class='tab active' data-filter='all'>All</button>"]
 
     adv_metrics: list[AgentMetrics] = []
     total_violations = 0
     for regime, metrics in results.items():
         safe_regime = html.escape(regime)
-        regime_pills.append(f"<button class='pill' data-filter='{safe_regime}'>{safe_regime}</button>")
+        tab_buttons.append(f"<button class='tab' data-filter='{safe_regime}'>{safe_regime}</button>")
         for m in metrics:
             total_violations += m.invariant_violations
             if m.agent_id == "adversarial_mm":
                 adv_metrics.append(m)
 
             is_primary = m.agent_id == "adversarial_mm"
-            row_cls = "row-primary" if is_primary else ""
-            pnl_cls = "num-pos" if m.mean_pnl_ticks >= 0 else "num-neg"
-            mk_cls = "num-pos" if m.mean_adverse_markout_5 >= 0 else "num-neg"
-            dot = "<span class='dot'></span>" if is_primary else "<span class='dot muted'></span>"
-            badge = (
-                "<span class='badge ok'>PASS</span>"
+            row_cls = "ours" if is_primary else ""
+            pnl_cls = "pos" if m.mean_pnl_ticks >= 0 else "neg"
+            mk_cls = "pos" if m.mean_adverse_markout_5 >= 0 else "neg"
+            inv_status = (
+                "<span class='status-ok'>PASS</span>"
                 if m.invariant_violations == 0
-                else f"<span class='badge fail'>{m.invariant_violations} viol</span>"
+                else f"<span class='status-bad'>{m.invariant_violations} FAIL</span>"
             )
             rows_html.append(
                 f"<tr class='{row_cls}' data-regime='{safe_regime}'>"
-                f"<td class='regime-cell'>{safe_regime}</td>"
-                f"<td class='agent-cell'>{dot}<span>{html.escape(m.agent_id)}</span></td>"
-                f"<td class='{pnl_cls}'>{m.mean_pnl_ticks:+.1f} <span class='ci'>± {m.ci95_pnl_ticks:.1f}</span></td>"
+                f"<td class='col-regime'>{safe_regime}</td>"
+                f"<td class='col-agent'>{html.escape(m.agent_id)}</td>"
+                f"<td class='{pnl_cls}'>{m.mean_pnl_ticks:+.1f} <span class='ci'>(&plusmn;{m.ci95_pnl_ticks:.1f})</span></td>"
                 f"<td>{m.mean_step_sharpe:.2f}</td>"
                 f"<td>{m.mean_max_drawdown_ticks:.1f}</td>"
                 f"<td>{m.max_abs_inventory}</td>"
                 f"<td class='{mk_cls}'>{m.mean_adverse_markout_5:+.2f}</td>"
-                f"<td>{m.p99_latency_us:.1f} us</td>"
-                f"<td>{badge}</td>"
+                f"<td>{m.p99_latency_us:.1f} &mu;s</td>"
+                f"<td>{inv_status}</td>"
                 f"</tr>"
             )
 
@@ -71,258 +70,237 @@ def _render_html_report(
     else:
         avg_pnl = peak_sharpe = worst_dd = max_p99 = 0.0
 
-    generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     # Escape '</' so embedded JSON cannot break out of <script> context.
     trace_json = json.dumps(trace_rows).replace("</", "<\\/")
-    inv_status_cls = "kpi-ok" if total_violations == 0 else "kpi-bad"
-    inv_label = "0 violations" if total_violations == 0 else f"{total_violations} violations"
+    viol_cls = "status-ok" if total_violations == 0 else "status-bad"
+    viol_text = "0 violations" if total_violations == 0 else f"{total_violations} violations"
 
     html_doc = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Adversarial Market-Making Agent — Evaluation Report</title>
+  <title>Problem 3 — Adversarial Market-Making Tear Sheet</title>
   <style>
-    :root {{
-      --bg: #f6f7f9;
-      --surface: #ffffff;
-      --surface-alt: #f9fafb;
-      --border: #e4e7ec;
-      --ink: #101828;
-      --muted: #667085;
-      --accent: #1d4ed8;
-      --accent-soft: #eff4ff;
-      --pos: #15803d;
-      --pos-soft: #ecfdf3;
-      --neg: #b91c1c;
-      --amber: #d97706;
-    }}
     * {{ box-sizing: border-box; }}
     body {{
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
-      background: var(--bg);
-      color: var(--ink);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+      background: #fafaf9;
+      color: #1c1917;
       margin: 0;
-      padding: 32px 24px 48px;
-      line-height: 1.45;
-      -webkit-font-smoothing: antialiased;
+      padding: 40px 24px 64px;
+      line-height: 1.5;
     }}
-    .wrap {{ max-width: 1120px; margin: 0 auto; }}
-    header {{
+    .page {{
+      max-width: 980px;
+      margin: 0 auto;
+      background: #ffffff;
+      border: 1px solid #e7e5e4;
+      border-top: 3px solid #1c1917;
+      padding: 32px 36px 36px;
+    }}
+    .doc-header {{
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 12px;
+      padding-bottom: 16px;
+      border-bottom: 1px solid #e7e5e4;
+    }}
+    h1 {{
+      font-size: 20px;
+      font-weight: 600;
+      margin: 0;
+      letter-spacing: -0.015em;
+    }}
+    .doc-meta {{
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      color: #78716c;
+    }}
+    .summary-strip {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 28px;
+      padding: 14px 0;
+      border-bottom: 1px solid #e7e5e4;
+      margin-bottom: 28px;
+      font-size: 13px;
+    }}
+    .stat-label {{
+      color: #78716c;
+      margin-right: 6px;
+    }}
+    .stat-val {{
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-weight: 600;
+      color: #1c1917;
+    }}
+    .section-head {{
       display: flex;
       flex-wrap: wrap;
       justify-content: space-between;
       align-items: flex-end;
       gap: 12px;
-      margin-bottom: 24px;
+      margin-bottom: 10px;
     }}
-    .eyebrow {{
-      font-size: 12px;
+    h2 {{
+      font-size: 14px;
       font-weight: 600;
-      letter-spacing: 0.06em;
       text-transform: uppercase;
-      color: var(--accent);
-      margin: 0 0 4px;
+      letter-spacing: 0.05em;
+      color: #44403c;
+      margin: 0;
     }}
-    h1 {{ font-size: 24px; font-weight: 650; margin: 0; letter-spacing: -0.02em; }}
-    .meta {{
-      font-size: 13px;
-      color: var(--muted);
-      background: var(--surface);
-      border: 1px solid var(--border);
-      padding: 6px 12px;
-      border-radius: 8px;
-      font-variant-numeric: tabular-nums;
-    }}
-    .kpis {{
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-      gap: 14px;
-      margin-bottom: 20px;
-    }}
-    .kpi {{
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 16px 18px;
-      box-shadow: 0 1px 2px rgba(16, 24, 40, 0.03);
-    }}
-    .kpi-label {{ font-size: 12px; color: var(--muted); font-weight: 500; margin-bottom: 6px; }}
-    .kpi-val {{ font-size: 22px; font-weight: 650; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }}
-    .kpi-sub {{ font-size: 12px; color: var(--muted); margin-top: 4px; }}
-    .kpi-ok {{ color: var(--pos); }}
-    .kpi-bad {{ color: var(--neg); }}
-    .card {{
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 20px 22px;
-      margin-bottom: 20px;
-      box-shadow: 0 1px 2px rgba(16, 24, 40, 0.03);
-    }}
-    .card-head {{
+    .tabs {{
       display: flex;
       flex-wrap: wrap;
-      justify-content: space-between;
-      align-items: center;
-      gap: 12px;
-      margin-bottom: 16px;
+      gap: 14px;
     }}
-    h2 {{ font-size: 16px; font-weight: 600; margin: 0; letter-spacing: -0.01em; }}
-    .subhead {{ font-size: 13px; color: var(--muted); margin: 2px 0 0; }}
-    .pills {{ display: flex; flex-wrap: wrap; gap: 6px; }}
-    .pill {{
-      border: 1px solid var(--border);
-      background: var(--surface-alt);
-      color: var(--muted);
-      font-size: 12px;
-      font-weight: 500;
-      padding: 5px 10px;
-      border-radius: 999px;
+    .tab {{
+      background: none;
+      border: none;
+      border-bottom: 2px solid transparent;
+      padding: 4px 2px;
+      font-size: 12.5px;
+      color: #78716c;
       cursor: pointer;
-      transition: all 0.12s ease;
     }}
-    .pill:hover {{ color: var(--ink); border-color: #cfd5df; }}
-    .pill.active {{
-      background: var(--ink);
-      color: #ffffff;
-      border-color: var(--ink);
-    }}
-    .table-wrap {{ overflow-x: auto; }}
-    table {{ width: 100%; border-collapse: collapse; font-size: 13.5px; font-variant-numeric: tabular-nums; }}
-    th {{
-      font-size: 11.5px;
+    .tab:hover {{ color: #1c1917; }}
+    .tab.active {{
+      color: #1c1917;
       font-weight: 600;
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
-      color: var(--muted);
-      padding: 10px 12px;
-      border-bottom: 1px solid var(--border);
+      border-bottom-color: #1c1917;
+    }}
+    .table-scroll {{ overflow-x: auto; margin-bottom: 34px; }}
+    table {{
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+      font-variant-numeric: tabular-nums;
+    }}
+    th {{
+      font-size: 11px;
+      font-weight: 600;
+      color: #57534e;
       text-align: right;
+      padding: 9px 10px;
+      border-top: 1px solid #1c1917;
+      border-bottom: 1px solid #1c1917;
       white-space: nowrap;
     }}
     td {{
-      padding: 11px 12px;
-      border-bottom: 1px solid #f0f2f5;
+      padding: 8px 10px;
+      border-bottom: 1px solid #f0efed;
       text-align: right;
       white-space: nowrap;
     }}
-    th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) {{ text-align: left; }}
-    tbody tr:hover {{ background: #fafbfc; }}
-    tr.row-primary {{ background: var(--accent-soft); }}
-    tr.row-primary:hover {{ background: #e6eeff; }}
-    .regime-cell {{ color: var(--muted); font-weight: 500; }}
-    .agent-cell {{ display: flex; align-items: center; gap: 8px; font-weight: 500; }}
-    tr.row-primary .agent-cell {{ font-weight: 650; color: var(--ink); }}
-    .dot {{ width: 7px; height: 7px; border-radius: 50%; background: var(--accent); display: inline-block; }}
-    .dot.muted {{ background: #cbd5e1; }}
-    .ci {{ color: var(--muted); font-size: 12px; font-weight: 400; }}
-    .num-pos {{ color: var(--pos); font-weight: 600; }}
-    .num-neg {{ color: var(--neg); font-weight: 600; }}
-    .badge {{ display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600; }}
-    .ok {{ background: var(--pos-soft); color: var(--pos); }}
-    .fail {{ background: #fef2f2; color: var(--neg); }}
-    .legend {{ display: flex; flex-wrap: wrap; gap: 16px; font-size: 12.5px; color: var(--muted); align-items: center; }}
-    .legend span {{ display: inline-flex; align-items: center; gap: 6px; }}
-    .swatch {{ width: 12px; height: 3px; border-radius: 2px; display: inline-block; }}
-    .chart-box {{ position: relative; }}
+    th:nth-child(1), td:nth-child(1),
+    th:nth-child(2), td:nth-child(2) {{ text-align: left; }}
+    tbody tr:hover {{ background: #fafaf9; }}
+    tr.ours {{ background: #f8fafc; }}
+    tr.ours td.col-agent {{
+      font-weight: 600;
+      color: #0f172a;
+      border-left: 2px solid #1e3a8a;
+    }}
+    .col-regime {{ color: #57534e; }}
+    .ci {{ color: #a8a29e; font-size: 12px; font-weight: 400; }}
+    .pos {{ color: #166534; }}
+    .neg {{ color: #991b1b; }}
+    .status-ok, .status-bad {{
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px;
+      font-weight: 600;
+    }}
+    .status-ok {{ color: #166534; }}
+    .status-bad {{ color: #991b1b; }}
+    .chart-caption {{
+      font-size: 12.5px;
+      color: #78716c;
+      margin: 4px 0 12px;
+    }}
     canvas {{
       width: 100%;
-      height: 270px;
+      height: 290px;
       display: block;
-      background: var(--surface-alt);
-      border: 1px solid var(--border);
-      border-radius: 8px;
+      border: 1px solid #e7e5e4;
+      background: #ffffff;
     }}
     .readout {{
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px;
+      color: #57534e;
       margin-top: 8px;
-      font-size: 12.5px;
-      color: var(--muted);
-      font-variant-numeric: tabular-nums;
       min-height: 18px;
+    }}
+    footer {{
+      margin-top: 28px;
+      padding-top: 12px;
+      border-top: 1px solid #e7e5e4;
+      font-size: 12px;
+      color: #78716c;
     }}
   </style>
 </head>
 <body>
-  <div class="wrap">
-    <header>
-      <div>
-        <p class="eyebrow">Yubi Engineering Challenge · Problem 3</p>
-        <h1>Adversarial Market-Making Evaluation</h1>
-      </div>
-      <div class="meta">Generated {html.escape(generated_at)} &middot; Seed {seed} &middot; {episodes} episodes/regime</div>
+  <main class="page">
+    <header class="doc-header">
+      <h1>Problem 3 &mdash; Adversarial Market-Making Tear Sheet</h1>
+      <div class="doc-meta">{html.escape(generated_at)} &middot; seed={seed} &middot; n={episodes}/regime</div>
     </header>
 
-    <section class="kpis">
-      <div class="kpi">
-        <div class="kpi-label">Avg Mean PnL (Adversarial MM)</div>
-        <div class="kpi-val">{avg_pnl:+.1f} ticks</div>
-        <div class="kpi-sub">Across all {len(results)} market regimes</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label">Peak Step Sharpe</div>
-        <div class="kpi-val">{peak_sharpe:.2f}</div>
-        <div class="kpi-sub">Risk-adjusted spread capture</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label">Worst Mean Drawdown</div>
-        <div class="kpi-val">{worst_dd:.1f} ticks</div>
-        <div class="kpi-sub">Kill-switch cap at 350.0 ticks</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label">Safety &amp; Accounting Invariants</div>
-        <div class="kpi-val {inv_status_cls}">{inv_label}</div>
-        <div class="kpi-sub">Max p99 decision latency: {max_p99:.1f} us</div>
-      </div>
-    </section>
+    <div class="summary-strip">
+      <div><span class="stat-label">Mean PnL (ours):</span><span class="stat-val">{avg_pnl:+.1f} ticks</span></div>
+      <div><span class="stat-label">Peak Step Sharpe:</span><span class="stat-val">{peak_sharpe:.2f}</span></div>
+      <div><span class="stat-label">Worst Mean DD:</span><span class="stat-val">{worst_dd:.1f} ticks</span></div>
+      <div><span class="stat-label">Max p99 Latency:</span><span class="stat-val">{max_p99:.1f} &mu;s</span></div>
+      <div><span class="stat-label">Invariants:</span><span class="stat-val {viol_cls}">{viol_text}</span></div>
+    </div>
 
-    <section class="card">
-      <div class="card-head">
-        <div>
-          <h2>Head-to-Head Tournament &amp; Stress Benchmarks</h2>
-          <p class="subhead">Shared price-time priority LOB with maker rebate (-0.5 bps) and taker fee (2.0 bps)</p>
-        </div>
-        <div class="pills" id="regimeFilters">{"".join(regime_pills)}</div>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Regime</th><th>Agent</th><th>Mean PnL ± 95% CI</th><th>Step Sharpe</th>
-              <th>Max DD</th><th>Max |Q|</th><th>5-Step Markout</th>
-              <th>p99 Latency</th><th>Invariants</th>
-            </tr>
-          </thead>
-          <tbody id="benchBody">{"".join(rows_html)}</tbody>
-        </table>
-      </div>
-    </section>
+    <div class="section-head">
+      <h2>Tournament &amp; Stress Summary</h2>
+      <div class="tabs" id="regimeFilters">{"".join(tab_buttons)}</div>
+    </div>
+    <div class="table-scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>Regime</th>
+            <th>Strategy</th>
+            <th>Mean PnL (&plusmn;95% CI)</th>
+            <th>Step Sharpe</th>
+            <th>Max DD</th>
+            <th>Max |Q|</th>
+            <th>5-Step Markout</th>
+            <th>p99 Latency</th>
+            <th>Audit</th>
+          </tr>
+        </thead>
+        <tbody id="benchBody">{"".join(rows_html)}</tbody>
+      </table>
+    </div>
 
-    <section class="card">
-      <div class="card-head">
-        <div>
-          <h2>Toxic Regime Microstructure Telemetry</h2>
-          <p class="subhead">Sample episode trace showing real-time VPIN spikes and bounded inventory control</p>
-        </div>
-        <div class="legend">
-          <span><i class="swatch" style="background:#d97706"></i>VPIN [0..1] (dashed: 0.58 defensive)</span>
-          <span><i class="swatch" style="background:#1d4ed8"></i>Inventory [-40..+40]</span>
-        </div>
-      </div>
-      <div class="chart-box">
-        <canvas id="telemetryChart" width="1060" height="270"></canvas>
-        <div class="readout" id="chartReadout">Hover over chart to inspect step-level VPIN, inventory, and equity.</div>
-      </div>
-    </section>
-  </div>
+    <div class="section-head">
+      <h2>Toxic Regime Sample Trace (Seed {seed + 777})</h2>
+    </div>
+    <p class="chart-caption">Top panel: VPIN [0..1] with 0.58 defensive threshold. Bottom panel: Inventory position [-40..+40].</p>
+    <canvas id="telemetryChart" width="908" height="290"></canvas>
+    <div class="readout" id="chartReadout">Move cursor across plot to inspect step telemetry.</div>
+
+    <footer>
+      Shared price-time priority LOB &middot; tick=0.01 &middot; maker rebate -0.5 bps &middot; taker fee 2.0 bps &middot; Q_max=40 &middot; drawdown halt=350 ticks.
+    </footer>
+  </main>
 
   <script>
-    const pills = document.querySelectorAll('#regimeFilters .pill');
+    const tabs = document.querySelectorAll('#regimeFilters .tab');
     const rows = document.querySelectorAll('#benchBody tr');
-    pills.forEach(btn => {{
+    tabs.forEach(btn => {{
       btn.addEventListener('click', () => {{
-        pills.forEach(p => p.classList.remove('active'));
+        tabs.forEach(t => t.classList.remove('active'));
         btn.classList.add('active');
         const f = btn.dataset.filter;
         rows.forEach(r => {{
@@ -336,56 +314,61 @@ def _render_html_report(
     const readout = document.getElementById('chartReadout');
     const ctx = canvas.getContext('2d');
     const W = canvas.width, H = canvas.height;
-    const padL = 46, padR = 46, padT = 18, padB = 26;
-    const plotW = W - padL - padR, plotH = H - padT - padB;
+    const padL = 48, padR = 16;
+
+    const drawPanel = (yTop, pH, vals, minV, maxV, color, yTicks, refLine, title) => {{
+      const plotW = W - padL - padR;
+      ctx.strokeStyle = '#f0efed';
+      ctx.lineWidth = 1;
+      ctx.font = '10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+      yTicks.forEach(tv => {{
+        const y = yTop + (1 - (tv - minV) / (maxV - minV)) * pH;
+        ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+        ctx.fillStyle = '#78716c';
+        ctx.textAlign = 'right';
+        ctx.fillText(String(tv), padL - 7, y + 3.5);
+      }});
+
+      if (refLine !== null) {{
+        const yRef = yTop + (1 - (refLine - minV) / (maxV - minV)) * pH;
+        ctx.save();
+        ctx.setLineDash([3, 3]);
+        ctx.strokeStyle = '#a8a29e';
+        ctx.beginPath(); ctx.moveTo(padL, yRef); ctx.lineTo(W - padR, yRef); ctx.stroke();
+        ctx.restore();
+      }}
+
+      ctx.strokeStyle = '#d6d3d1';
+      ctx.beginPath(); ctx.moveTo(padL, yTop); ctx.lineTo(padL, yTop + pH); ctx.lineTo(W - padR, yTop + pH); ctx.stroke();
+
+      ctx.fillStyle = '#44403c';
+      ctx.textAlign = 'left';
+      ctx.fillText(title, padL + 6, yTop + 12);
+
+      if (vals.length > 1) {{
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        vals.forEach((v, i) => {{
+          const x = padL + (i / (vals.length - 1)) * plotW;
+          const y = yTop + (1 - (v - minV) / Math.max(1e-6, maxV - minV)) * pH;
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }});
+        ctx.stroke();
+      }}
+    }};
 
     const renderChart = (hoverIdx = null) => {{
       ctx.clearRect(0, 0, W, H);
       if (trace.length < 2) return;
-
-      // Subtle horizontal gridlines
-      ctx.strokeStyle = '#e5e7eb';
-      ctx.lineWidth = 1;
-      ctx.font = '11px -apple-system, sans-serif';
-      [0, 0.25, 0.5, 0.75, 1].forEach(frac => {{
-        const y = padT + (1 - frac) * plotH;
-        ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
-        ctx.fillStyle = '#98a2b3';
-        ctx.textAlign = 'right';
-        ctx.fillText(frac.toFixed(2), padL - 8, y + 4);
-        const invLabel = Math.round(-45 + frac * 90);
-        ctx.textAlign = 'left';
-        ctx.fillText((invLabel > 0 ? '+' : '') + invLabel, W - padR + 8, y + 4);
-      }});
-
-      // Defensive VPIN threshold line (0.58)
-      const yThresh = padT + (1 - 0.58) * plotH;
-      ctx.save();
-      ctx.setLineDash([4, 4]);
-      ctx.strokeStyle = 'rgba(217, 119, 6, 0.45)';
-      ctx.beginPath(); ctx.moveTo(padL, yThresh); ctx.lineTo(W - padR, yThresh); ctx.stroke();
-      ctx.restore();
-
-      const drawSeries = (vals, color, minV, maxV) => {{
-        ctx.strokeStyle = color;
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        vals.forEach((v, i) => {{
-          const x = padL + (i / (vals.length - 1)) * plotW;
-          const y = padT + (1 - (v - minV) / Math.max(1e-6, maxV - minV)) * plotH;
-          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-        }});
-        ctx.stroke();
-      }};
-
-      drawSeries(trace.map(r => r.vpin), '#d97706', 0, 1);
-      drawSeries(trace.map(r => r.inventory), '#1d4ed8', -45, 45);
+      drawPanel(16, 108, trace.map(r => r.vpin), 0, 1, '#b45309', [0, 0.5, 1.0], 0.58, 'VPIN');
+      drawPanel(152, 114, trace.map(r => r.inventory), -40, 40, '#1e3a8a', [-40, 0, 40], 0, 'Inventory (lots)');
 
       if (hoverIdx !== null && trace[hoverIdx]) {{
-        const x = padL + (hoverIdx / (trace.length - 1)) * plotW;
-        ctx.strokeStyle = '#94a3b8';
+        const x = padL + (hoverIdx / (trace.length - 1)) * (W - padL - padR);
+        ctx.strokeStyle = '#78716c';
         ctx.lineWidth = 1;
-        ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, H - padB); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(x, 16); ctx.lineTo(x, 266); ctx.stroke();
       }}
     }};
 
@@ -393,19 +376,18 @@ def _render_html_report(
     canvas.addEventListener('mousemove', (e) => {{
       if (trace.length < 2) return;
       const rect = canvas.getBoundingClientRect();
-      const scaleX = W / rect.width;
-      const x = (e.clientX - rect.left) * scaleX;
-      const frac = Math.max(0, Math.min(1, (x - padL) / plotW));
+      const x = (e.clientX - rect.left) * (W / rect.width);
+      const frac = Math.max(0, Math.min(1, (x - padL) / (W - padL - padR)));
       const idx = Math.round(frac * (trace.length - 1));
       const pt = trace[idx];
       if (pt) {{
         renderChart(idx);
-        readout.textContent = `Step t=${{pt.t}} · VPIN: ${{pt.vpin.toFixed(3)}} · Inventory: ${{pt.inventory > 0 ? '+' : ''}}${{pt.inventory}} · Equity: ${{pt.equity >= 0 ? '+' : ''}}${{pt.equity.toFixed(1)}} ticks`;
+        readout.textContent = `t=${{pt.t}}  |  VPIN=${{pt.vpin.toFixed(3)}}  |  inv=${{pt.inventory > 0 ? '+' : ''}}${{pt.inventory}}  |  equity=${{pt.equity >= 0 ? '+' : ''}}${{pt.equity.toFixed(1)}} ticks`;
       }}
     }});
     canvas.addEventListener('mouseleave', () => {{
       renderChart(null);
-      readout.textContent = 'Hover over chart to inspect step-level VPIN, inventory, and equity.';
+      readout.textContent = 'Move cursor across plot to inspect step telemetry.';
     }});
   </script>
 </body>
