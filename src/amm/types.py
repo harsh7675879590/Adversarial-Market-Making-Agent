@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+import math
 from typing import Protocol
 
 
@@ -176,10 +177,12 @@ class MarketConfig:
     stp_enabled: bool = True  # Self-trade prevention
 
     def __post_init__(self) -> None:
-        if self.tick_size <= 0:
-            raise ValueError(f"tick_size must be > 0, got {self.tick_size}")
-        if self.lot_size <= 0:
-            raise ValueError(f"lot_size must be > 0, got {self.lot_size}")
+        if not math.isfinite(self.tick_size) or self.tick_size <= 0:
+            raise ValueError(f"tick_size must be finite and > 0, got {self.tick_size}")
+        if not math.isfinite(self.lot_size) or self.lot_size <= 0:
+            raise ValueError(f"lot_size must be finite and > 0, got {self.lot_size}")
+        if not math.isfinite(self.maker_fee_bps) or not math.isfinite(self.taker_fee_bps):
+            raise ValueError("maker_fee_bps and taker_fee_bps must be finite")
         if self.initial_mid_ticks <= 0:
             raise ValueError(f"initial_mid_ticks must be > 0, got {self.initial_mid_ticks}")
         if self.l2_depth <= 0:
@@ -217,12 +220,41 @@ class AgentConfig:
     def __post_init__(self) -> None:
         if not self.agent_id:
             raise ValueError("agent_id must be non-empty")
+        float_fields = (
+            self.gamma_base,
+            self.inventory_risk_accel,
+            self.kappa_default,
+            self.horizon_steps,
+            self.min_half_spread_ticks,
+            self.max_half_spread_ticks,
+            self.vol_ewma_alpha,
+            self.ofi_ewma_alpha,
+            self.vpin_defensive_threshold,
+            self.vpin_halt_threshold,
+            self.toxicity_spread_coeff,
+            self.asymmetry_coeff,
+            self.markout_ewma_alpha,
+            self.spoof_cancel_ratio_threshold,
+            self.max_drawdown_ticks,
+        )
+        if not all(math.isfinite(val) for val in float_fields):
+            raise ValueError("All floating-point AgentConfig parameters must be finite")
         if self.max_inventory <= 0:
             raise ValueError(f"max_inventory must be > 0, got {self.max_inventory}")
         if self.base_order_qty <= 0 or self.max_order_qty < self.base_order_qty:
             raise ValueError("base_order_qty must be > 0 and <= max_order_qty")
         if self.gamma_base <= 0 or self.kappa_default <= 0 or self.horizon_steps <= 0:
             raise ValueError("gamma_base, kappa_default, and horizon_steps must be > 0")
+        if self.inventory_risk_accel < 0 or self.toxicity_spread_coeff < 0 or self.asymmetry_coeff < 0:
+            raise ValueError("Risk/toxicity multipliers must be >= 0")
+        if self.spoof_cancel_ratio_threshold < 0 or self.markout_horizon < 1:
+            raise ValueError("Invalid spoof threshold or markout_horizon")
+        if not (
+            0.0 < self.vol_ewma_alpha <= 1.0
+            and 0.0 < self.ofi_ewma_alpha <= 1.0
+            and 0.0 < self.markout_ewma_alpha <= 1.0
+        ):
+            raise ValueError("EWMA alphas must be in (0, 1]")
         if self.min_half_spread_ticks < 0 or self.max_half_spread_ticks < self.min_half_spread_ticks:
             raise ValueError("Invalid half-spread bounds")
         if self.vpin_bucket_volume <= 0 or self.vpin_window_buckets <= 0:

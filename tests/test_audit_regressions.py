@@ -298,3 +298,174 @@ def test_step_pnls_telescopes_to_exact_final_pnl_and_lru_fill_dedup(tmp_path: Pa
 
     # 3) CLI operational health-check probe
     assert cli_main(["--health-check", "--report-dir", str(tmp_path)]) == 0
+    assert (tmp_path / "benchmark_metadata.json").exists() is False  # health-check writes no benchmark files
+
+
+def test_partial_fill_same_ts_same_order_and_send_error_persistence_and_threading() -> None:
+    """Verify same-timestamp equal-size partial fills are not dropped, send errors persist, and locking works."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    class PartialAndErrorAdapter(TournamentAdapter):
+        def __init__(self) -> None:
+            self.step_i = 0
+            self.sent: list[QuoteIntent] = []
+
+        def poll(self):
+            self.step_i += 1
+            f_part = {"ts": 2, "order_id": 55, "side": "BID", "price_ticks": 1000, "qty": 2, "is_maker": True, "fee_ticks": -0.5}
+            if self.step_i == 1:
+                return {"ts": 1, "best_bid": 999, "best_ask": 1001, "bid_size": 5, "ask_size": 5, "inventory": 0, "cash": -200.0}
+            if self.step_i == 2:
+                # Two distinct partial fills of identical qty on the same order_id and timestamp!
+                return {"ts": 2, "best_bid": 999, "best_ask": 1001, "bid_size": 5, "ask_size": 5, "inventory": 4, "cash": -4200.0, "my_fills": [f_part, f_part]}
+            if self.step_i == 3:
+                # Duplicate replay of the batch -> both already seen.
+                return {"ts": 3, "best_bid": 999, "best_ask": 1001, "bid_size": 5, "ask_size": 5, "inventory": 4, "cash": -4200.0, "my_fills": [f_part, f_part]}
+            return {"ts": self.step_i, "best_bid": 999, "best_ask": 1001, "bid_size": 5, "ask_size": 5, "inventory": 4, "cash": -4200.0}
+
+        def send_quotes(self, quotes: QuoteIntent) -> None:
+            if self.step_i in (4, 5):
+                raise ConnectionError("order channel down")
+            self.sent.append(quotes)
+
+    cfg = AgentConfig(max_drawdown_ticks=100.0)
+    runner = AgentRunner(PartialAndErrorAdapter(), AdversarialMarketMaker(cfg), config=cfg)
+
+    # Tick 1 starts with negative cash=-200.0 -> initial peak equity must be -200.0 (no phantom kill switch!)
+    q1 = runner.step()
+    assert q1.reason != "risk_kill_switch" and runner.guard.kill_switch_tripped is False
+
+    # Tick 2 processes BOTH partial fills (-0.5 * 2 = -1.0); Tick 3 deduplicates replay.
+    runner.step()
+    runner.step()
+    assert runner.health_status()["cumulative_fees_ticks"] == -1.0
+
+    # Consecutive send_quotes failures on ticks 4 and 5 must NOT reset bad_ticks or send_errors.
+    q4 = runner.step()
+    assert q4.reason == "adapter_send_error" and runner.bad_ticks == 1 and runner.send_errors == 1
+    q5 = runner.step()
+    assert q5.reason == "adapter_send_error" and runner.bad_ticks == 2 and runner.send_errors == 2
+
+    # Tick 6 recovers cleanly -> resets both counters.
+    q6 = runner.step()
+    assert q6.bid_ticks is not None and runner.bad_ticks == 0 and runner.send_errors == 0
+
+    # cash_includes_fees=True skips subtracting _cumulative_fees_ticks from equity.
+    class NetCashAdapter(TournamentAdapter):
+        def poll(self):
+            return {
+                "ts": 1, "best_bid": 999, "best_ask": 1001, "bid_size": 5, "ask_size": 5,
+                "inventory": 0, "cash": 0.0,
+                "my_fills": [{"ts": 1, "order_id": 1, "side": "BID", "price_ticks": 1000, "qty": 1, "is_maker": False, "fee_ticks": 500.0}],
+            }
+        def send_quotes(self, quotes: QuoteIntent) -> None:
+            pass
+
+    net_runner = AgentRunner(NetCashAdapter(), AdversarialMarketMaker(cfg), config=cfg, cash_includes_fees=True)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_step = pool.submit(net_runner.step)
+        f_hs = pool.submit(net_runner.health_status)
+        f_shut = pool.submit(net_runner.shutdown)
+        f_step.result()
+        assert "send_errors" in f_hs.result()
+        assert f_shut.result().reason == "graceful_shutdown"
+    assert net_runner.guard.kill_switch_tripped is False
+
+
+def test_parse_observation_strict_fill_bool_ids_and_l1_l2_mismatch() -> None:
+    good = {"ts": 10, "best_bid": 999, "best_ask": 1001, "bid_size": 4, "ask_size": 4, "inventory": 0, "cash": 0.0}
+    assert parse_observation({**good, "my_fills": [{"side": "BID", "price_ticks": 1000, "qty": 1, "is_maker": "false"}]}) is None
+    assert parse_observation({**good, "my_fills": [{"side": "BID", "price_ticks": 1000, "qty": 1, "order_id": True}]}) is None
+    assert parse_observation({**good, "tape": [{"side": "BID", "price_ticks": 1000, "qty": 1, "trade_id": True}]}) is None
+    assert parse_observation({**good, "bids": [[998, 4]], "asks": [[1001, 4]]}) is None  # best_bid contradicts bids[0]
+    assert parse_observation({**good, "bids": [[999, 4]], "asks": []}) is None          # best_ask contradicts empty asks
+
+
+def test_risk_guard_cancel_existing_override_and_resting_headroom() -> None:
+    from amm.adversaries import RegimeConfig
+    from amm.simulator import run_tournament_episode
+
+    cfg = AgentConfig(max_inventory=10, max_order_qty=6, max_drawdown_ticks=100.0)
+    guard = RiskGuard(cfg)
+
+    # Non-cancelling strategy with 6 resting bid lots and inv=2 -> remaining bid headroom = 2 lots.
+    raw = QuoteIntent(bid_ticks=999, bid_qty=5, ask_ticks=1001, ask_qty=5, cancel_existing=False)
+    safe = guard.sanitize(raw, inventory=2, reference_mid_ticks=1000.0, drawdown_ticks=0.0, resting_bid_qty=6, resting_ask_qty=2)
+    assert safe.bid_qty == 2 and safe.ask_qty == 5 and safe.cancel_existing is False
+
+    # Kill-switch unwind MUST force cancel_existing=True so old resting orders are cancelled.
+    killed = guard.sanitize(raw, inventory=3, reference_mid_ticks=1000.0, drawdown_ticks=150.0, resting_bid_qty=4, resting_ask_qty=0)
+    assert guard.kill_switch_tripped is True
+    assert killed.cancel_existing is True and killed.bid_qty == 0 and killed.ask_qty <= 3
+
+    # End-to-end tournament containment for a strategy returning cancel_existing=False.
+    class LazyRestingStrategy:
+        agent_id = "lazy_mm"
+        def reset(self) -> None: pass
+        def on_step(self, snapshot, *args, **kwargs):
+            return QuoteIntent(bid_ticks=(snapshot.best_bid or 9999), bid_qty=4, ask_ticks=(snapshot.best_ask or 10001), ask_qty=4, cancel_existing=False)
+
+    res = run_tournament_episode(
+        [LazyRestingStrategy()],
+        regime=RegimeConfig(name="lazy_stress", steps=100, informed_prob=0.5, noise_arrival_rate=2.0),
+        seed=1888,
+    )
+    assert res["lazy_mm"]["invariant_violations"] == 0
+    assert res["lazy_mm"]["max_abs_inventory"] <= AgentConfig().max_inventory
+
+
+def test_simulator_final_step_dd_validation_configs_baselines_and_stp_off(tmp_path: Path) -> None:
+    import json
+    from amm.adversaries import AdversarialFlowEngine, RegimeConfig
+    from amm.cli import main as cli_main
+    from amm.simulator import run_tournament_episode
+    from amm.strategy import AvellanedaStoikovBaseline, NaiveSymmetricMarketMaker
+
+    # 1) Final-step adverse move must be reflected in max_drawdown_ticks.
+    shock_regime = RegimeConfig(
+        name="final_shock", steps=2, base_vol_ticks=0.0, jump_prob=1.0, jump_std_ticks=12.0,
+        noise_arrival_rate=4.0, informed_prob=0.9,
+    )
+    res_shock = run_tournament_episode([NaiveSymmetricMarketMaker(half_spread_ticks=1, order_qty=4)], regime=shock_regime, seed=42)
+    rec = res_shock["naive_mm"]
+    assert abs(rec["step_pnls_sum"] - rec["pnl_ticks"]) < 1e-6
+    assert rec["max_drawdown_ticks"] >= max(0.0, -rec["pnl_ticks"]) - 1e-6
+
+    # 2) Duplicate or empty strategies rejected cleanly.
+    with pytest.raises(ValueError):
+        run_tournament_episode([], regime=shock_regime, seed=1)
+    with pytest.raises(ValueError):
+        run_tournament_episode([NaiveSymmetricMarketMaker("dup"), NaiveSymmetricMarketMaker("dup")], regime=shock_regime, seed=1)
+
+    # 3) NaN / inf rejection in MarketConfig & AgentConfig.
+    with pytest.raises(ValueError):
+        MarketConfig(tick_size=float("nan"))
+    with pytest.raises(ValueError):
+        MarketConfig(maker_fee_bps=float("inf"))
+    with pytest.raises(ValueError):
+        AgentConfig(gamma_base=float("nan"))
+    with pytest.raises(ValueError):
+        AgentConfig(vol_ewma_alpha=1.5)
+
+    # 4) Baseline strategies unit checks + empty-book AdversarialFlowEngine + STP disabled LOB.
+    as_mm = AvellanedaStoikovBaseline()
+    empty_snap = L2Snapshot(1, (), (), None, 0.01, 1.0)
+    assert as_mm.on_step(empty_snap, (), (), 0, 0.0, 0.0, 0.0).bid_ticks is None
+    naive = NaiveSymmetricMarketMaker()
+    assert naive.on_step(empty_snap, (), (), 0, 0.0, 0.0, 0.0).bid_ticks is None
+
+    empty_lob = LimitOrderBook(MarketConfig(stp_enabled=False))
+    empty_lob.submit_order("mm", Side.ASK, 2, 1005, timestamp=1)
+    _, self_trades, _ = empty_lob.submit_order("mm", Side.BID, 2, 1005, timestamp=2)
+    assert len(self_trades) == 1 and empty_lob.stp_prevented_count == 0
+
+    flow = AdversarialFlowEngine(RegimeConfig(name="empty_book_test", steps=5, spoof_prob=1.0), seed=99)
+    tr_empty = flow.step_adversaries(LimitOrderBook(), timestamp=1)
+    assert tr_empty == []
+
+    # 5) CLI writes companion benchmark_metadata.json without breaking benchmark_results.json.
+    rc = cli_main(["--episodes", "1", "--seed", "1300", "--report-dir", str(tmp_path)])
+    assert rc == 0
+    meta = json.loads((tmp_path / "benchmark_metadata.json").read_text(encoding="utf-8"))
+    assert meta["seed"] == 1300 and meta["trace_seed"] == 2077 and meta["episodes_per_regime"] == 1
+    assert "&radic;N scaled" in (tmp_path / "benchmark_report.html").read_text(encoding="utf-8")

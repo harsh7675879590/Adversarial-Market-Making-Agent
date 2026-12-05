@@ -97,6 +97,8 @@ def run_tournament_episode(
     check_invariants: bool = True,
 ) -> dict[str, dict]:
     """Run one deterministic episode with one or multiple competing MMs on a shared LOB."""
+    if not strategies:
+        raise ValueError("strategies must not be empty")
     mcfg = market_config or MarketConfig()
     acfg = agent_config or AgentConfig()
     lob = LimitOrderBook(mcfg)
@@ -104,10 +106,15 @@ def run_tournament_episode(
 
     states: dict[str, _EpisodeState] = {}
     for strat in strategies:
+        aid = strat.agent_id
+        if not aid:
+            raise ValueError("Strategy agent_id must be non-empty")
+        if aid in states:
+            raise ValueError(f"Duplicate strategy agent_id in tournament: {aid!r}")
         strat.reset()
         guard = RiskGuard(
             AgentConfig(
-                agent_id=strat.agent_id,
+                agent_id=aid,
                 max_inventory=acfg.max_inventory,
                 base_order_qty=acfg.base_order_qty,
                 max_order_qty=acfg.max_order_qty,
@@ -115,7 +122,7 @@ def run_tournament_episode(
                 price_collar_ticks=acfg.price_collar_ticks,
             )
         )
-        states[strat.agent_id] = _EpisodeState(strategy=strat, guard=guard)
+        states[aid] = _EpisodeState(strategy=strat, guard=guard)
 
     recent_trades: list[Trade] = []
     # Seed initial outer book at t=0.
@@ -159,6 +166,14 @@ def run_tournament_episode(
                 drawdown_ticks=dd,
                 cancel_to_trade_ratio=c2t,
             )
+            resting_bid_qty = 0
+            resting_ask_qty = 0
+            if not raw_intent.cancel_existing:
+                for ro in lob.resting_orders_for_agent(aid):
+                    if ro.side is Side.BID:
+                        resting_bid_qty += ro.qty
+                    else:
+                        resting_ask_qty += ro.qty
             intent = st.guard.sanitize(
                 raw_intent,
                 inventory=ledger.inventory,
@@ -166,6 +181,8 @@ def run_tournament_episode(
                 drawdown_ticks=dd,
                 best_bid=snap.best_bid,
                 best_ask=snap.best_ask,
+                resting_bid_qty=resting_bid_qty,
+                resting_ask_qty=resting_ask_qty,
             )
             t1 = time.perf_counter_ns()
             st.latencies_ns.append(t1 - t0)
@@ -174,17 +191,19 @@ def run_tournament_episode(
             if intent.cancel_existing:
                 lob.cancel_agent_orders(aid)
 
-            # Invariant check on sanitized quote before submission.
+            # Invariant check on sanitized quote + remaining resting exposure before submission.
             if check_invariants:
+                open_bid = 0 if intent.cancel_existing else resting_bid_qty
+                open_ask = 0 if intent.cancel_existing else resting_ask_qty
                 if (
                     intent.bid_ticks is not None
                     and intent.ask_ticks is not None
                     and intent.bid_ticks >= intent.ask_ticks
                 ):
                     st.invariant_violations += 1
-                if ledger.inventory + intent.bid_qty > acfg.max_inventory:
+                if ledger.inventory + open_bid + intent.bid_qty > acfg.max_inventory:
                     st.invariant_violations += 1
-                if ledger.inventory - intent.ask_qty < -acfg.max_inventory:
+                if ledger.inventory - open_ask - intent.ask_qty < -acfg.max_inventory:
                     st.invariant_violations += 1
 
             step_trades: list[Trade] = []
@@ -254,6 +273,8 @@ def run_tournament_episode(
     for aid, st in states.items():
         ledger = lob.get_ledger(aid)
         final_pnl = ledger.equity_ticks(final_mark)
+        st.peak_equity = max(st.peak_equity, final_pnl)
+        st.max_drawdown = max(st.max_drawdown, max(0.0, st.peak_equity - final_pnl))
         # Record final step's post-adversary execution + mark return so sum(step_pnls) == final_pnl.
         st.step_pnls.append(final_pnl - st.prev_equity)
         step_arr = np.asarray(st.step_pnls, dtype=np.float64)
@@ -317,8 +338,11 @@ def evaluate_suite(
         for ep in range(episodes_per_regime):
             regime_salt = zlib.crc32(regime.name.encode("utf-8")) % 10_000
             seed = base_seed + ep * 101 + regime_salt
+            if seed in TUNE_SEEDS:
+                raise ValueError(f"Eval seed {seed} overlaps TUNE_SEEDS {TUNE_SEEDS}")
+            if seed in eval_seeds_used:
+                raise ValueError(f"Seed collision detected in evaluate_suite for regime={regime.name!r}: {seed}")
             eval_seeds_used.add(seed)
-            assert seed not in TUNE_SEEDS, f"Eval seed {seed} overlaps TUNE_SEEDS"
             # Compete head-to-head on the same shared order book for fair comparison.
             strats: list[MarketMakerStrategy] = [
                 AdversarialMarketMaker(AgentConfig(agent_id="adversarial_mm")),

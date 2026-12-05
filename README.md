@@ -110,7 +110,7 @@ docker build -t yubi-amm:latest .; if ($?) { docker run --rm -v "${PWD}/reports:
 ```text
 .
 ├── README.md                       # Architecture, badges, dashboard preview, and runbooks
-├── SUBMISSION.md                   # <= 800-word technical report (Yubi template)
+├── SUBMISSION.md                   # Technical report
 ├── Dockerfile                      # Non-root Python 3.12.4 container image
 ├── compose.yaml                    # Compose service mounting ./reports -> /app/reports
 ├── Makefile                        # Unix convenience targets (run, test, bench, tune)

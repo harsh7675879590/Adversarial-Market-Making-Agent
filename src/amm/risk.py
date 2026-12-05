@@ -63,6 +63,8 @@ class RiskGuard:
         drawdown_ticks: float,
         best_bid: int | None = None,
         best_ask: int | None = None,
+        resting_bid_qty: int = 0,
+        resting_ask_qty: int = 0,
     ) -> QuoteIntent:
         """Enforce inventory bounds, finite prices, collars, post-only, non-crossed quotes, and drawdown halt."""
         raw_bid = intent.bid_ticks
@@ -76,6 +78,7 @@ class RiskGuard:
 
         bid_qty = _sanitize_qty(intent.bid_qty, self.config.max_order_qty)
         ask_qty = _sanitize_qty(intent.ask_qty, self.config.max_order_qty)
+        cancel_existing = bool(intent.cancel_existing)
         reason = intent.reason
 
         if math.isfinite(drawdown_ticks) and drawdown_ticks >= self.config.max_drawdown_ticks:
@@ -83,6 +86,7 @@ class RiskGuard:
 
         if self.kill_switch_tripped:
             self.stats.kill_switch_activations += 1
+            cancel_existing = True
             reason = "risk_kill_switch"
             # Sticky halt: drop all quotes cleanly or allow strictly inventory-reducing passive unwind.
             if inventory > 0 and ask_ticks is not None and ask_qty > 0:
@@ -104,9 +108,20 @@ class RiskGuard:
                     telemetry=intent.telemetry,
                 )
 
-        # Hard inventory cap: fill of full quoted size must never exceed [-Q_max, +Q_max].
-        headroom_long = max(0, self.config.max_inventory - inventory)
-        headroom_short = max(0, self.config.max_inventory + inventory)
+        # Account for resting exposure if existing orders will not be cancelled first.
+        open_bid = 0 if cancel_existing else max(0, resting_bid_qty)
+        open_ask = 0 if cancel_existing else max(0, resting_ask_qty)
+        if not cancel_existing and (
+            inventory + open_bid > self.config.max_inventory
+            or inventory - open_ask < -self.config.max_inventory
+        ):
+            cancel_existing = True
+            open_bid = 0
+            open_ask = 0
+
+        # Hard inventory cap: fill of full quoted + resting size must never exceed [-Q_max, +Q_max].
+        headroom_long = max(0, self.config.max_inventory - inventory - open_bid)
+        headroom_short = max(0, self.config.max_inventory + inventory - open_ask)
 
         if bid_qty > headroom_long:
             bid_qty = headroom_long
@@ -178,7 +193,7 @@ class RiskGuard:
             bid_qty=bid_qty,
             ask_ticks=ask_ticks,
             ask_qty=ask_qty,
-            cancel_existing=intent.cancel_existing,
+            cancel_existing=cancel_existing,
             reason=reason,
             telemetry=intent.telemetry,
         )

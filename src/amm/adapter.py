@@ -7,6 +7,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 import logging
 import math
+import threading
 from typing import Any
 
 from amm.risk import RiskGuard
@@ -142,6 +143,10 @@ def parse_observation(raw: dict[str, Any] | None, *, last_ts: int | None = None)
 
         if bids and asks and bids[0].price_ticks >= asks[0].price_ticks:
             return None
+        if bb is not None and bids_raw is not None and (not bids or bids[0].price_ticks != bb):
+            return None
+        if ba is not None and asks_raw is not None and (not asks or asks[0].price_ticks != ba):
+            return None
 
         last_trade = raw.get("last_trade_ticks")
         if last_trade is not None and not _valid_pos_int(last_trade):
@@ -195,18 +200,29 @@ def _coerce_trade(item: Any, default_ts: int) -> Trade:
     price = item["price_ticks"]
     qty = item["qty"]
     ts = item.get("ts", default_ts)
-    if not _valid_pos_int(price) or not _valid_pos_int(qty) or not _is_strict_int(ts) or ts < 0:
+    trade_id = item.get("trade_id", 0)
+    maker_oid = item.get("maker_order_id", 0)
+    taker_oid = item.get("taker_order_id", 0)
+    if (
+        not _valid_pos_int(price)
+        or not _valid_pos_int(qty)
+        or not _is_strict_int(ts)
+        or ts < 0
+        or not _is_strict_int(trade_id)
+        or not _is_strict_int(maker_oid)
+        or not _is_strict_int(taker_oid)
+    ):
         raise ValueError("Invalid Trade fields")
     return Trade(
-        trade_id=int(item.get("trade_id", 0)),
+        trade_id=trade_id,
         timestamp=ts,
         price_ticks=price,
         qty=qty,
         aggressor_side=side,
         maker_id=str(item.get("maker_id", "")),
         taker_id=str(item.get("taker_id", "")),
-        maker_order_id=int(item.get("maker_order_id", 0)),
-        taker_order_id=int(item.get("taker_order_id", 0)),
+        maker_order_id=maker_oid,
+        taker_order_id=taker_oid,
     )
 
 
@@ -221,15 +237,25 @@ def _coerce_fill(item: Any, default_ts: int) -> Fill:
     qty = item["qty"]
     ts = item.get("ts", default_ts)
     fee = _valid_finite_float(item.get("fee_ticks", 0.0))
-    if not _valid_pos_int(price) or not _valid_pos_int(qty) or not _is_strict_int(ts) or ts < 0 or fee is None:
+    order_id = item.get("order_id", 0)
+    is_maker = item.get("is_maker", True)
+    if (
+        not _valid_pos_int(price)
+        or not _valid_pos_int(qty)
+        or not _is_strict_int(ts)
+        or ts < 0
+        or fee is None
+        or not _is_strict_int(order_id)
+        or not isinstance(is_maker, bool)
+    ):
         raise ValueError("Invalid Fill fields")
     return Fill(
         timestamp=ts,
-        order_id=int(item.get("order_id", 0)),
+        order_id=order_id,
         side=side,
         price_ticks=price,
         qty=qty,
-        is_maker=bool(item.get("is_maker", True)),
+        is_maker=is_maker,
         fee_ticks=fee,
     )
 
@@ -242,34 +268,42 @@ class AgentRunner:
         adapter: TournamentAdapter,
         strategy: MarketMakerStrategy,
         config: AgentConfig | None = None,
+        *,
+        cash_includes_fees: bool = False,
     ) -> None:
         self.adapter = adapter
         self.strategy = strategy
         self.config = config or AgentConfig(agent_id=strategy.agent_id)
+        self.cash_includes_fees = cash_includes_fees
         self.guard = RiskGuard(self.config)
+        self._lock = threading.RLock()
         self.bad_ticks: int = 0
+        self.send_errors: int = 0
         self._last_ts: int | None = None
         self._last_mid: float | None = None
-        self._peak_equity: float = 0.0
+        self._peak_equity: float | None = None
         self._cumulative_fees_ticks: float = 0.0
-        self._seen_fill_keys: OrderedDict[tuple[int, int, int], None] = OrderedDict()
+        self._seen_fill_keys: OrderedDict[tuple[int, int, Side, int, int, bool, float, int], None] = OrderedDict()
         self._max_seen_fills: int = 20_000
 
     def health_status(self) -> dict[str, Any]:
         """Return runtime diagnostics for operational health checks."""
-        return {
-            "agent_id": self.config.agent_id,
-            "bad_ticks": self.bad_ticks,
-            "kill_switch_tripped": self.guard.kill_switch_tripped,
-            "last_ts": self._last_ts,
-            "cumulative_fees_ticks": self._cumulative_fees_ticks,
-            "seen_fills_cached": len(self._seen_fill_keys),
-        }
+        with self._lock:
+            return {
+                "agent_id": self.config.agent_id,
+                "bad_ticks": self.bad_ticks,
+                "send_errors": self.send_errors,
+                "kill_switch_tripped": self.guard.kill_switch_tripped,
+                "last_ts": self._last_ts,
+                "cumulative_fees_ticks": self._cumulative_fees_ticks,
+                "seen_fills_cached": len(self._seen_fill_keys),
+            }
 
     def shutdown(self) -> QuoteIntent:
         """Gracefully cancel all resting quotes before worker exit."""
-        logger.info("AgentRunner shutting down; pulling all resting quotes (agent_id=%s)", self.config.agent_id)
-        return self._pull_all("graceful_shutdown")
+        with self._lock:
+            logger.info("AgentRunner shutting down; pulling all resting quotes (agent_id=%s)", self.config.agent_id)
+            return self._pull_all("graceful_shutdown")
 
     def _pull_all(self, reason: str) -> QuoteIntent:
         pull = QuoteIntent(
@@ -288,65 +322,88 @@ class AgentRunner:
 
     def step(self) -> QuoteIntent:
         """Poll one tick, validate strictly, pull quotes on bad data or exceptions, else quote safely."""
-        try:
-            raw_payload = self.adapter.poll()
-        except Exception:
-            self.bad_ticks += 1
-            logger.warning("Adapter poll raised exception (bad_ticks=%d)", self.bad_ticks, exc_info=True)
-            return self._pull_all("adapter_poll_error")
+        with self._lock:
+            try:
+                raw_payload = self.adapter.poll()
+            except Exception:
+                self.bad_ticks += 1
+                logger.warning("Adapter poll raised exception (bad_ticks=%d)", self.bad_ticks, exc_info=True)
+                return self._pull_all("adapter_poll_error")
 
-        parsed = parse_observation(raw_payload, last_ts=self._last_ts)
-        if parsed is None:
-            self.bad_ticks += 1
-            logger.warning("Rejected malformed or stale observation (bad_ticks=%d)", self.bad_ticks)
-            return self._pull_all("bad_or_stale_feed")
+            parsed = parse_observation(raw_payload, last_ts=self._last_ts)
+            if parsed is None:
+                self.bad_ticks += 1
+                logger.warning("Rejected malformed or stale observation (bad_ticks=%d)", self.bad_ticks)
+                return self._pull_all("bad_or_stale_feed")
 
-        self.bad_ticks = 0
-        self._last_ts = parsed.snapshot.timestamp
-        mid = parsed.snapshot.mid_ticks if parsed.snapshot.mid_ticks is not None else self._last_mid
-        self._last_mid = mid
-        ref_mid = mid if mid is not None else 10_000.0
+            self._last_ts = parsed.snapshot.timestamp
+            mid = parsed.snapshot.mid_ticks if parsed.snapshot.mid_ticks is not None else self._last_mid
+            self._last_mid = mid
+            ref_mid = mid if mid is not None else 10_000.0
 
-        deduped_fills: list[Fill] = []
-        for f in parsed.recent_fills:
-            key = (f.timestamp, f.order_id, f.qty)
-            if key not in self._seen_fill_keys:
-                self._seen_fill_keys[key] = None
-                if len(self._seen_fill_keys) > self._max_seen_fills:
-                    self._seen_fill_keys.popitem(last=False)
-                self._cumulative_fees_ticks += f.fee_ticks
-                deduped_fills.append(f)
+            deduped_fills: list[Fill] = []
+            batch_counts: dict[tuple[int, int, Side, int, int, bool, float], int] = {}
+            for f in parsed.recent_fills:
+                base_key = (f.timestamp, f.order_id, f.side, f.price_ticks, f.qty, f.is_maker, f.fee_ticks)
+                occ = batch_counts.get(base_key, 0)
+                batch_counts[base_key] = occ + 1
+                key = (*base_key, occ)
+                if key in self._seen_fill_keys:
+                    self._seen_fill_keys.move_to_end(key)
+                else:
+                    self._seen_fill_keys[key] = None
+                    if len(self._seen_fill_keys) > self._max_seen_fills:
+                        self._seen_fill_keys.popitem(last=False)
+                    self._cumulative_fees_ticks += f.fee_ticks
+                    deduped_fills.append(f)
 
-        equity = parsed.cash_ticks + parsed.inventory * ref_mid - self._cumulative_fees_ticks
-        self._peak_equity = max(self._peak_equity, equity)
-        drawdown = max(0.0, self._peak_equity - equity)
+            fee_offset = 0.0 if self.cash_includes_fees else self._cumulative_fees_ticks
+            equity = parsed.cash_ticks + parsed.inventory * ref_mid - fee_offset
+            if self._peak_equity is None:
+                self._peak_equity = equity
+            else:
+                self._peak_equity = max(self._peak_equity, equity)
+            drawdown = max(0.0, self._peak_equity - equity)
 
-        try:
-            raw_intent = self.strategy.on_step(
-                snapshot=parsed.snapshot,
-                recent_trades=parsed.recent_trades,
-                recent_fills=tuple(deduped_fills),
+            try:
+                raw_intent = self.strategy.on_step(
+                    snapshot=parsed.snapshot,
+                    recent_trades=parsed.recent_trades,
+                    recent_fills=tuple(deduped_fills),
+                    inventory=parsed.inventory,
+                    equity_ticks=equity,
+                    drawdown_ticks=drawdown,
+                    cancel_to_trade_ratio=parsed.cancel_to_trade_ratio,
+                )
+            except Exception:
+                self.bad_ticks += 1
+                logger.exception("Strategy on_step raised exception; pulling all quotes")
+                return self._pull_all("strategy_exception")
+
+            safe_intent = self.guard.sanitize(
+                raw_intent,
                 inventory=parsed.inventory,
-                equity_ticks=equity,
+                reference_mid_ticks=ref_mid,
                 drawdown_ticks=drawdown,
-                cancel_to_trade_ratio=parsed.cancel_to_trade_ratio,
+                best_bid=parsed.snapshot.best_bid,
+                best_ask=parsed.snapshot.best_ask,
             )
-        except Exception:
-            self.bad_ticks += 1
-            logger.exception("Strategy on_step raised exception; pulling all quotes")
-            return self._pull_all("strategy_exception")
+            try:
+                self.adapter.send_quotes(safe_intent)
+            except Exception:
+                self.bad_ticks += 1
+                self.send_errors += 1
+                logger.exception("Adapter send_quotes raised exception (send_errors=%d)", self.send_errors)
+                return QuoteIntent(
+                    bid_ticks=None,
+                    bid_qty=0,
+                    ask_ticks=None,
+                    ask_qty=0,
+                    cancel_existing=True,
+                    reason="adapter_send_error",
+                    telemetry=safe_intent.telemetry,
+                )
 
-        safe_intent = self.guard.sanitize(
-            raw_intent,
-            inventory=parsed.inventory,
-            reference_mid_ticks=ref_mid,
-            drawdown_ticks=drawdown,
-            best_bid=parsed.snapshot.best_bid,
-            best_ask=parsed.snapshot.best_ask,
-        )
-        try:
-            self.adapter.send_quotes(safe_intent)
-        except Exception:
-            self.bad_ticks += 1
-            logger.exception("Adapter send_quotes raised exception")
-        return safe_intent
+            self.bad_ticks = 0
+            self.send_errors = 0
+            return safe_intent

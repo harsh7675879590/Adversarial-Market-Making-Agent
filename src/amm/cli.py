@@ -730,7 +730,7 @@ def _render_html_report(
       <div class="kpi-card">
         <div class="kpi-label">Peak Step Sharpe</div>
         <div class="kpi-value">{kpi_sharpe_html}</div>
-        <div class="kpi-note">Per-episode step Sharpe (&radic;(N&minus;1) scaled, adversarial_mm)</div>
+        <div class="kpi-note">Per-episode step Sharpe (&radic;N scaled, adversarial_mm)</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">Worst Mean DD (ours)</div>
@@ -1131,12 +1131,14 @@ def _sample_trace(seed: int = 777) -> list[dict[str, float]]:
                 )
 
         if t % 2 == 0:
+            ledger_post = lob.get_ledger(strat.agent_id)
+            eq_post = ledger_post.equity_ticks(lob.mid_ticks())
             rows.append(
                 {
                     "t": float(t),
                     "vpin": float(intent.telemetry.get("vpin", 0.0)),
-                    "inventory": float(lob.get_ledger(strat.agent_id).inventory),
-                    "equity": float(round(eq, 2)),
+                    "inventory": float(ledger_post.inventory),
+                    "equity": float(round(eq_post, 2)),
                 }
             )
     return rows
@@ -1209,6 +1211,18 @@ def main(argv: list[str] | None = None) -> int:
     json_path = args.report_dir / "benchmark_results.json"
     _atomic_write_text(json_path, json.dumps(json_payload, indent=2))
 
+    meta_path = args.report_dir / "benchmark_metadata.json"
+    meta_payload = {
+        "seed": args.seed,
+        "trace_seed": args.seed + 777,
+        "trace_mode": "solo_toxic_informed",
+        "episodes_per_regime": args.episodes,
+        "total_invariant_violations": total_violations,
+        "elapsed_seconds": round(elapsed, 4),
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+    }
+    _atomic_write_text(meta_path, json.dumps(meta_payload, indent=2))
+
     html_path = args.report_dir / "benchmark_report.html"
     _render_html_report(
         results,
@@ -1220,7 +1234,7 @@ def main(argv: list[str] | None = None) -> int:
 
     logger.info("Benchmark completed in %.2fs (invariant_violations=%d)", elapsed, total_violations)
     print(f"\nCompleted in {elapsed:.2f}s | Total invariant violations: {total_violations}")
-    print(f"Artifacts written: {json_path}, {html_path}")
+    print(f"Artifacts written: {json_path}, {meta_path}, {html_path}")
     return 0 if total_violations == 0 else 1
 
 
