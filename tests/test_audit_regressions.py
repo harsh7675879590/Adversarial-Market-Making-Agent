@@ -246,6 +246,6 @@ def test_cli_end_to_end_and_tune_script_and_frontend_parity(tmp_path: Path) -> N
     assert len(re.findall(r"<tr class=.*?data-regime='([^']+)'", html_txt)) == 15
 
     # Verify benchmarks/tune.py runs cleanly.
-    tune_proc = subprocess.run([sys.executable, "benchmarks/tune.py"], capture_output=True, text=True, check=False)
+    tune_proc = subprocess.run([sys.executable, "benchmarks/tune.py", "--steps", "150"], capture_output=True, text=True, check=False)
     assert tune_proc.returncode == 0
     assert "Top configurations on TUNE_SEEDS" in tune_proc.stdout

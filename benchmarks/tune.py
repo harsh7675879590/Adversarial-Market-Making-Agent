@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import argparse
+from dataclasses import replace
 from itertools import product
 
 from amm.adversaries import PRESET_REGIMES
@@ -10,9 +12,15 @@ from amm.strategy import AdversarialMarketMaker
 from amm.types import AgentConfig
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Grid search on TUNE_SEEDS (0..5)")
+    parser.add_argument("--steps", type=int, default=1200, help="Simulation steps per tuning episode")
+    args = parser.parse_args(argv)
+    if args.steps < 1:
+        parser.error("--steps must be >= 1")
+
     assert all(s < EVAL_BASE_SEED for s in TUNE_SEEDS), "TUNE_SEEDS must be disjoint from eval seeds"
-    regime = PRESET_REGIMES["toxic_informed"]
+    regime = replace(PRESET_REGIMES["toxic_informed"], steps=args.steps)
 
     grid = list(
         product(

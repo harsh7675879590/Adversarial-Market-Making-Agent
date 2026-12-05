@@ -31,7 +31,7 @@ An automated market-making agent and deterministic price-time priority Limit Ord
 ### Core Design Choices
 - **Integer ticks and lots:** All prices and sizes in the LOB and ledger use integer ticks (`tick_size = 0.01`) and lots to prevent floating-point drift in matching and accounting.
 - **No oracle leakage:** Strategies implement `MarketMakerStrategy` (`src/amm/types.py`) and only receive public `L2Snapshot`, trade tape, own fills, inventory, equity, and cancel-to-trade ratio—never the simulator's latent fundamental price.
-- **Independent risk boundary:** `RiskGuard` (`src/amm/risk.py`) sanitizes every `QuoteIntent` outside the strategy, guaranteeing $|q_t \pm \text{qty}| \le Q_{\max}$, `bid < ask`, post-only touch safety, finite bounds, and drawdown kill-switch flattening even under buggy or adversarial strategy outputs.
+- **Independent risk boundary:** `RiskGuard` (`src/amm/risk.py`) sanitizes every `QuoteIntent` outside the strategy, guaranteeing `|q_t ± qty| <= Q_max`, `bid < ask`, post-only touch safety, finite bounds, and drawdown kill-switch flattening even under buggy or adversarial strategy outputs.
 - **Disjoint tune/eval seeds:** Parameter calibration (`benchmarks/tune.py`) runs strictly on `TUNE_SEEDS` (`0..5`), while evaluation defaults to `EVAL_BASE_SEED = 1000` with explicit overlap assertions.
 
 ## Repository Layout
