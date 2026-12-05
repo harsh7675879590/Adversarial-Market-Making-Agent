@@ -19,6 +19,24 @@ from amm.types import AgentConfig, Fill, MarketConfig, MarketMakerStrategy, Side
 TUNE_SEEDS: tuple[int, ...] = (0, 1, 2, 3, 4, 5)
 EVAL_BASE_SEED: int = 1000
 
+_T_CRIT_95_TABLE: dict[int, float] = {
+    1: 12.706205, 2: 4.302653, 3: 3.182446, 4: 2.776445, 5: 2.570582,
+    6: 2.446912, 7: 2.364624, 8: 2.306004, 9: 2.262157, 10: 2.228139,
+    11: 2.200985, 12: 2.178813, 13: 2.160369, 14: 2.144787, 15: 2.131450,
+}
+
+
+def student_t_crit_95(df: int) -> float:
+    """Two-sided 95% Student-t critical value for degrees of freedom df >= 1."""
+    if df < 1:
+        return 0.0
+    if df in _T_CRIT_95_TABLE:
+        return _T_CRIT_95_TABLE[df]
+    z = 1.959963984540054
+    z3 = z * z * z
+    z5 = z3 * z * z
+    return z + (z3 + z) / (4.0 * df) + (5.0 * z5 + 16.0 * z3 + 3.0 * z) / (96.0 * df * df)
+
 
 @dataclass(frozen=True, slots=True)
 class AgentMetrics:
@@ -237,9 +255,9 @@ def run_tournament_episode(
         ledger = lob.get_ledger(aid)
         final_pnl = ledger.equity_ticks(final_mark)
         step_arr = np.asarray(st.step_pnls, dtype=np.float64)
-        step_std = float(np.std(step_arr)) if len(step_arr) > 1 else 0.0
+        step_std = float(np.std(step_arr, ddof=1)) if len(step_arr) > 1 else 0.0
         step_sharpe = (
-            float(np.mean(step_arr) / step_std * math.sqrt(regime.steps))
+            float(np.mean(step_arr) / step_std * math.sqrt(len(step_arr)))
             if step_std > 1e-12
             else 0.0
         )
@@ -275,6 +293,10 @@ def evaluate_suite(
     include_oos: bool = True,
 ) -> dict[str, list[AgentMetrics]]:
     """Evaluate Adversarial MM vs Pure A-S vs Naive MM across isolated & tournament suites."""
+    if episodes_per_regime < 1:
+        raise ValueError(f"episodes_per_regime must be >= 1, got {episodes_per_regime}")
+    if base_seed < 0:
+        raise ValueError(f"base_seed must be >= 0, got {base_seed}")
     acfg = AgentConfig()
     mcfg = MarketConfig()
     output: dict[str, list[AgentMetrics]] = {}
@@ -320,7 +342,11 @@ def evaluate_suite(
             all_lat_us = np.concatenate([np.array(r["latencies_ns"], dtype=np.float64) for r in recs]) / 1000.0
 
             pnl_std = float(np.std(pnls, ddof=1)) if len(pnls) > 1 else 0.0
-            ci95 = 1.96 * pnl_std / math.sqrt(len(pnls)) if len(pnls) > 1 else 0.0
+            ci95 = (
+                student_t_crit_95(len(pnls) - 1) * pnl_std / math.sqrt(len(pnls))
+                if len(pnls) > 1
+                else 0.0
+            )
             ep_sharpe = float(np.mean(pnls) / pnl_std) if pnl_std > 1e-12 else 0.0
 
             agg_risk = RiskAuditStats(

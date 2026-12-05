@@ -31,6 +31,18 @@ class RegimeConfig:
     spoof_prob: float = 0.05
     spoof_qty: int = 18
 
+    def __post_init__(self) -> None:
+        if not self.name:
+            raise ValueError("RegimeConfig name must be non-empty")
+        if self.steps <= 0:
+            raise ValueError(f"steps must be > 0, got {self.steps}")
+        if self.base_vol_ticks < 0 or self.jump_std_ticks < 0:
+            raise ValueError("Volatility parameters must be >= 0")
+        if not (0.0 <= self.jump_prob <= 1.0 and 0.0 <= self.informed_prob <= 1.0 and 0.0 <= self.spoof_prob <= 1.0):
+            raise ValueError("Probabilities must be in [0, 1]")
+        if self.noise_qty_max < 1 or self.informed_qty_max < 1:
+            raise ValueError("Max order quantities must be >= 1")
+
 
 PRESET_REGIMES: dict[str, RegimeConfig] = {
     "benign": RegimeConfig(
@@ -193,9 +205,9 @@ class AdversarialFlowEngine:
 
         # 4. Momentum / cascade sweeper bursts.
         if self._cascade_remaining <= 0 and self.rng.random() < self.regime.cascade_prob:
-            self._cascade_dir = 1 if self._drift_dir >= 0 and self.rng.random() < 0.5 else -1
-            if self._drift_dir != 0:
-                self._cascade_dir = self._drift_dir
+            self._cascade_dir = (
+                self._drift_dir if self._drift_dir != 0 else (1 if self.rng.random() < 0.5 else -1)
+            )
             self._cascade_remaining = self.regime.cascade_burst_len
 
         if self._cascade_remaining > 0:

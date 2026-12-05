@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+import logging
 import math
 from typing import Any
 
 from amm.risk import RiskGuard
+
+logger = logging.getLogger(__name__)
 from amm.types import (
     AgentConfig,
     Fill,
@@ -68,29 +71,36 @@ def _valid_finite_float(val: Any, *, min_val: float | None = None, positive: boo
     return f
 
 
-def _parse_l2_levels(raw_levels: Any) -> tuple[L2Level, ...] | None:
+def _parse_l2_levels(raw_levels: Any, *, descending: bool) -> tuple[L2Level, ...] | None:
     if not isinstance(raw_levels, (list, tuple)) or len(raw_levels) > MAX_L2_LEVELS:
         return None
     levels: list[L2Level] = []
+    prev_price: int | None = None
     for entry in raw_levels:
         if not isinstance(entry, (list, tuple)) or len(entry) != 2:
             return None
         p, q = entry
         if not _valid_pos_int(p) or not _valid_pos_int(q):
             return None
+        if prev_price is not None:
+            if descending and p >= prev_price:
+                return None
+            if not descending and p <= prev_price:
+                return None
+        prev_price = p
         levels.append(L2Level(price_ticks=p, qty=q, order_count=1))
     return tuple(levels)
 
 
 def parse_observation(raw: dict[str, Any] | None, *, last_ts: int | None = None) -> ParsedFeedTick | None:
-    """Strictly validate raw feed payloads. Returns None on malformed, crossed, NaN, or stale data."""
+    """Strictly validate raw feed payloads. Returns None on malformed, crossed, NaN, or duplicate/stale data."""
     if not isinstance(raw, dict):
         return None
     try:
         ts = raw["ts"]
         if not _is_strict_int(ts) or ts < 0:
             return None
-        if last_ts is not None and ts < last_ts:
+        if last_ts is not None and ts <= last_ts:
             return None
 
         bb = raw.get("best_bid")
@@ -116,14 +126,14 @@ def parse_observation(raw: dict[str, Any] | None, *, last_ts: int | None = None)
         bids_raw = raw.get("bids")
         asks_raw = raw.get("asks")
         if bids_raw is not None:
-            bids = _parse_l2_levels(bids_raw)
+            bids = _parse_l2_levels(bids_raw, descending=True)
             if bids is None:
                 return None
         else:
             bids = (L2Level(bb, bid_size, 1),) if bb is not None else ()
 
         if asks_raw is not None:
-            asks = _parse_l2_levels(asks_raw)
+            asks = _parse_l2_levels(asks_raw, descending=False)
             if asks is None:
                 return None
         else:
@@ -240,6 +250,18 @@ class AgentRunner:
         self._last_ts: int | None = None
         self._last_mid: float | None = None
         self._peak_equity: float = 0.0
+        self._cumulative_fees_ticks: float = 0.0
+        self._seen_fill_keys: set[tuple[int, int, int]] = set()
+
+    def health_status(self) -> dict[str, Any]:
+        """Return runtime diagnostics for operational health checks."""
+        return {
+            "agent_id": self.config.agent_id,
+            "bad_ticks": self.bad_ticks,
+            "kill_switch_tripped": self.guard.kill_switch_tripped,
+            "last_ts": self._last_ts,
+            "cumulative_fees_ticks": self._cumulative_fees_ticks,
+        }
 
     def _pull_all(self, reason: str) -> QuoteIntent:
         pull = QuoteIntent(
@@ -250,7 +272,10 @@ class AgentRunner:
             cancel_existing=True,
             reason=reason,
         )
-        self.adapter.send_quotes(pull)
+        try:
+            self.adapter.send_quotes(pull)
+        except Exception:
+            logger.exception("Failed to send pull-quotes intent (reason=%s)", reason)
         return pull
 
     def step(self) -> QuoteIntent:
@@ -259,11 +284,13 @@ class AgentRunner:
             raw_payload = self.adapter.poll()
         except Exception:
             self.bad_ticks += 1
+            logger.warning("Adapter poll raised exception (bad_ticks=%d)", self.bad_ticks, exc_info=True)
             return self._pull_all("adapter_poll_error")
 
         parsed = parse_observation(raw_payload, last_ts=self._last_ts)
         if parsed is None:
             self.bad_ticks += 1
+            logger.warning("Rejected malformed or stale observation (bad_ticks=%d)", self.bad_ticks)
             return self._pull_all("bad_or_stale_feed")
 
         self.bad_ticks = 0
@@ -272,7 +299,17 @@ class AgentRunner:
         self._last_mid = mid
         ref_mid = mid if mid is not None else 10_000.0
 
-        equity = parsed.cash_ticks + parsed.inventory * ref_mid
+        deduped_fills: list[Fill] = []
+        for f in parsed.recent_fills:
+            key = (f.timestamp, f.order_id, f.qty)
+            if key not in self._seen_fill_keys:
+                self._seen_fill_keys.add(key)
+                self._cumulative_fees_ticks += f.fee_ticks
+                deduped_fills.append(f)
+        if len(self._seen_fill_keys) > 20_000:
+            self._seen_fill_keys.clear()
+
+        equity = parsed.cash_ticks + parsed.inventory * ref_mid - self._cumulative_fees_ticks
         self._peak_equity = max(self._peak_equity, equity)
         drawdown = max(0.0, self._peak_equity - equity)
 
@@ -280,13 +317,15 @@ class AgentRunner:
             raw_intent = self.strategy.on_step(
                 snapshot=parsed.snapshot,
                 recent_trades=parsed.recent_trades,
-                recent_fills=parsed.recent_fills,
+                recent_fills=tuple(deduped_fills),
                 inventory=parsed.inventory,
                 equity_ticks=equity,
                 drawdown_ticks=drawdown,
                 cancel_to_trade_ratio=parsed.cancel_to_trade_ratio,
             )
         except Exception:
+            self.bad_ticks += 1
+            logger.exception("Strategy on_step raised exception; pulling all quotes")
             return self._pull_all("strategy_exception")
 
         safe_intent = self.guard.sanitize(
@@ -297,5 +336,9 @@ class AgentRunner:
             best_bid=parsed.snapshot.best_bid,
             best_ask=parsed.snapshot.best_ask,
         )
-        self.adapter.send_quotes(safe_intent)
+        try:
+            self.adapter.send_quotes(safe_intent)
+        except Exception:
+            self.bad_ticks += 1
+            logger.exception("Adapter send_quotes raised exception")
         return safe_intent

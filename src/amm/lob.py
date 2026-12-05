@@ -147,9 +147,9 @@ class LimitOrderBook:
                 resting_id, resting = next(iter(level.items()))
 
                 if self.config.stp_enabled and resting.agent_id == order.agent_id:
-                    # Cancel-resting Self-Trade Prevention: never execute wash trades.
+                    # Cancel-resting Self-Trade Prevention: never execute wash trades or inflate spoof cancel counts.
                     self.stp_prevented_count += 1
-                    self._remove_resting_order(resting_id, count_cancel=True)
+                    self._remove_resting_order(resting_id, count_cancel=False)
                     continue
 
                 match_qty = min(remaining, resting.remaining_qty)

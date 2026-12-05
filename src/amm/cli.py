@@ -7,14 +7,35 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 import html
 import json
+import logging
+import os
 from pathlib import Path
+import tempfile
 import time
 
 from amm.adversaries import PRESET_REGIMES
 from amm.lob import LimitOrderBook
 from amm.simulator import EVAL_BASE_SEED, AgentMetrics, evaluate_suite
 from amm.strategy import AdversarialMarketMaker
-from amm.types import AgentConfig, MarketConfig, Side
+from amm.types import AgentConfig, Fill, MarketConfig, Side
+
+logger = logging.getLogger(__name__)
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Write file atomically via same-directory temp file + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
 
 
 def _safe_inline_json(payload: object, *, indent: int | None = None) -> str:
@@ -171,8 +192,15 @@ def _render_html_report(
         peak_sharpe = max(m.mean_step_sharpe for m in adv_metrics)
         worst_dd = max(m.mean_max_drawdown_ticks for m in adv_metrics)
         max_p99 = max(m.p99_latency_us for m in adv_metrics)
+        kpi_pnl_html = f"{avg_pnl:+.1f}<span class='kpi-unit'>ticks</span>"
+        kpi_sharpe_html = f"{peak_sharpe:.2f}"
+        kpi_dd_html = f"{worst_dd:.1f}<span class='kpi-unit'>ticks</span>"
+        kpi_p99_html = f"{max_p99:.1f}<span class='kpi-unit'>&mu;s</span>"
     else:
-        avg_pnl = peak_sharpe = worst_dd = max_p99 = 0.0
+        kpi_pnl_html = "N/A"
+        kpi_sharpe_html = "N/A"
+        kpi_dd_html = "N/A"
+        kpi_p99_html = "N/A"
 
     observations, recommendations = _compute_insights(results, total_violations)
     obs_html = "".join(
@@ -633,22 +661,22 @@ def _render_html_report(
     <section class="kpi-grid" aria-label="Key Performance Metrics">
       <div class="kpi-card">
         <div class="kpi-label">Mean PnL (ours)</div>
-        <div class="kpi-value">{avg_pnl:+.1f}<span class="kpi-unit">ticks</span></div>
+        <div class="kpi-value">{kpi_pnl_html}</div>
         <div class="kpi-note">Mean across {len(adv_metrics)} regimes (adversarial_mm)</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">Peak Step Sharpe</div>
-        <div class="kpi-value">{peak_sharpe:.2f}</div>
+        <div class="kpi-value">{kpi_sharpe_html}</div>
         <div class="kpi-note">Highest annualized step Sharpe achieved</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">Worst Mean DD</div>
-        <div class="kpi-value">{worst_dd:.1f}<span class="kpi-unit">ticks</span></div>
+        <div class="kpi-value">{kpi_dd_html}</div>
         <div class="kpi-note">Kill-switch boundary set at 350.0 ticks</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">Max p99 Latency</div>
-        <div class="kpi-value">{max_p99:.1f}<span class="kpi-unit">&mu;s</span></div>
+        <div class="kpi-value">{kpi_p99_html}</div>
         <div class="kpi-note">Worst-case 99th percentile decision time</div>
       </div>
     </section>
@@ -709,8 +737,8 @@ def _render_html_report(
     <section class="card" aria-label="Toxic Regime Sample Trace">
       <div class="card-header">
         <div>
-          <h2>Toxic Regime Sample Trace (Seed {seed + 777})</h2>
-          <p class="card-sub">Step-level order-flow toxicity and inventory control under toxic_informed flow</p>
+          <h2>Toxic Regime Sample Trace (Solo Probe &middot; Seed {seed + 777})</h2>
+          <p class="card-sub">Isolated solo adversarial_mm episode (400 steps, toxic_informed) distinct from the {episodes}-episode head-to-head tournament above</p>
         </div>
       </div>
       <div class="charts-grid">
@@ -920,12 +948,11 @@ def _render_html_report(
   </script>
 </body>
 </html>"""
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(html_doc, encoding="utf-8")
+    _atomic_write_text(out_path, html_doc)
 
 
 def _sample_trace(seed: int = 777) -> list[dict[str, float]]:
-    """Capture step-level telemetry from a toxic_informed episode for dashboard plotting."""
+    """Capture step-level telemetry from a solo toxic_informed episode for dashboard plotting."""
     from amm.adversaries import AdversarialFlowEngine
     from amm.risk import RiskGuard
 
@@ -964,7 +991,8 @@ def _sample_trace(seed: int = 777) -> list[dict[str, float]]:
             best_ask=snap.best_ask,
         )
         recent_fills.clear()
-        lob.cancel_agent_orders(strat.agent_id)
+        if intent.cancel_existing:
+            lob.cancel_agent_orders(strat.agent_id)
 
         if intent.bid_ticks is not None and intent.bid_qty > 0:
             _, _, fills = lob.submit_order(strat.agent_id, Side.BID, intent.bid_qty, intent.bid_ticks, t)
@@ -976,8 +1004,7 @@ def _sample_trace(seed: int = 777) -> list[dict[str, float]]:
         recent_trades = flow.step_adversaries(lob, t)
         for tr in recent_trades:
             if tr.maker_id == strat.agent_id:
-                from amm.types import Fill
-
+                fee = tr.price_ticks * tr.qty * (mcfg.maker_fee_bps / 10_000.0)
                 recent_fills.append(
                     Fill(
                         timestamp=t,
@@ -986,7 +1013,7 @@ def _sample_trace(seed: int = 777) -> list[dict[str, float]]:
                         price_ticks=tr.price_ticks,
                         qty=tr.qty,
                         is_maker=True,
-                        fee_ticks=0.0,
+                        fee_ticks=fee,
                     )
                 )
 
@@ -1002,10 +1029,6 @@ def _sample_trace(seed: int = 777) -> list[dict[str, float]]:
     return rows
 
 
-# Needed for _sample_trace Side import cleanly at module level
-from amm.types import Side  # noqa: E402
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Adversarial Market-Making Agent Evaluator")
     parser.add_argument("--episodes", type=int, default=8, help="Episodes per market regime")
@@ -1013,6 +1036,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--report-dir", type=Path, default=Path("reports"), help="Directory for JSON/HTML artifacts")
     args = parser.parse_args(argv)
 
+    if args.episodes < 1:
+        parser.error("--episodes must be >= 1")
+    if args.seed < 0:
+        parser.error("--seed must be >= 0")
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     t0 = time.perf_counter()
     results = evaluate_suite(episodes_per_regime=args.episodes, base_seed=args.seed, include_oos=True)
     elapsed = time.perf_counter() - t0
@@ -1039,9 +1068,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"{m.mean_adverse_markout_5:>+9.2f} {m.p99_latency_us:>9.1f} {m.invariant_violations:>8d}"
             )
 
-    args.report_dir.mkdir(parents=True, exist_ok=True)
     json_path = args.report_dir / "benchmark_results.json"
-    json_path.write_text(json.dumps(json_payload, indent=2), encoding="utf-8")
+    _atomic_write_text(json_path, json.dumps(json_payload, indent=2))
 
     html_path = args.report_dir / "benchmark_report.html"
     _render_html_report(
@@ -1052,6 +1080,7 @@ def main(argv: list[str] | None = None) -> int:
         episodes=args.episodes,
     )
 
+    logger.info("Benchmark completed in %.2fs (invariant_violations=%d)", elapsed, total_violations)
     print(f"\nCompleted in {elapsed:.2f}s | Total invariant violations: {total_violations}")
     print(f"Artifacts written: {json_path}, {html_path}")
     return 0 if total_violations == 0 else 1

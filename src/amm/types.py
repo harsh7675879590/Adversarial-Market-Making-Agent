@@ -125,6 +125,10 @@ class L2Snapshot:
     def mid_ticks(self) -> float | None:
         if self.best_bid is not None and self.best_ask is not None:
             return 0.5 * (self.best_bid + self.best_ask)
+        if self.best_bid is not None:
+            return float(self.best_bid)
+        if self.best_ask is not None:
+            return float(self.best_ask)
         return float(self.last_trade_ticks) if self.last_trade_ticks is not None else None
 
     @property
@@ -171,6 +175,16 @@ class MarketConfig:
     l2_depth: int = 5
     stp_enabled: bool = True  # Self-trade prevention
 
+    def __post_init__(self) -> None:
+        if self.tick_size <= 0:
+            raise ValueError(f"tick_size must be > 0, got {self.tick_size}")
+        if self.lot_size <= 0:
+            raise ValueError(f"lot_size must be > 0, got {self.lot_size}")
+        if self.initial_mid_ticks <= 0:
+            raise ValueError(f"initial_mid_ticks must be > 0, got {self.initial_mid_ticks}")
+        if self.l2_depth <= 0:
+            raise ValueError(f"l2_depth must be > 0, got {self.l2_depth}")
+
 
 @dataclass(frozen=True, slots=True)
 class AgentConfig:
@@ -199,6 +213,24 @@ class AgentConfig:
     spoof_cancel_ratio_threshold: float = 4.5
     max_drawdown_ticks: float = 350.0
     price_collar_ticks: int = 60
+
+    def __post_init__(self) -> None:
+        if not self.agent_id:
+            raise ValueError("agent_id must be non-empty")
+        if self.max_inventory <= 0:
+            raise ValueError(f"max_inventory must be > 0, got {self.max_inventory}")
+        if self.base_order_qty <= 0 or self.max_order_qty < self.base_order_qty:
+            raise ValueError("base_order_qty must be > 0 and <= max_order_qty")
+        if self.gamma_base <= 0 or self.kappa_default <= 0 or self.horizon_steps <= 0:
+            raise ValueError("gamma_base, kappa_default, and horizon_steps must be > 0")
+        if self.min_half_spread_ticks < 0 or self.max_half_spread_ticks < self.min_half_spread_ticks:
+            raise ValueError("Invalid half-spread bounds")
+        if self.vpin_bucket_volume <= 0 or self.vpin_window_buckets <= 0:
+            raise ValueError("vpin_bucket_volume and vpin_window_buckets must be > 0")
+        if not (0.0 < self.vpin_defensive_threshold < self.vpin_halt_threshold <= 1.0):
+            raise ValueError("Must satisfy 0 < vpin_defensive_threshold < vpin_halt_threshold <= 1.0")
+        if self.max_drawdown_ticks <= 0 or self.price_collar_ticks <= 0:
+            raise ValueError("max_drawdown_ticks and price_collar_ticks must be > 0")
 
 
 class MarketMakerStrategy(Protocol):

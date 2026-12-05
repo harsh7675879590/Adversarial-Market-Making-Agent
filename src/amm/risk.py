@@ -85,14 +85,14 @@ class RiskGuard:
             self.stats.kill_switch_activations += 1
             reason = "risk_kill_switch"
             # Sticky halt: drop all quotes cleanly or allow strictly inventory-reducing passive unwind.
-            if inventory > 0 and ask_ticks is not None:
+            if inventory > 0 and ask_ticks is not None and ask_qty > 0:
                 bid_ticks = None
                 bid_qty = 0
-                ask_qty = min(ask_qty or self.config.base_order_qty, abs(inventory), self.config.max_order_qty)
-            elif inventory < 0 and bid_ticks is not None:
+                ask_qty = min(ask_qty, abs(inventory), self.config.max_order_qty)
+            elif inventory < 0 and bid_ticks is not None and bid_qty > 0:
                 ask_ticks = None
                 ask_qty = 0
-                bid_qty = min(bid_qty or self.config.base_order_qty, abs(inventory), self.config.max_order_qty)
+                bid_qty = min(bid_qty, abs(inventory), self.config.max_order_qty)
             else:
                 return QuoteIntent(
                     bid_ticks=None,
