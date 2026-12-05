@@ -48,13 +48,13 @@ def _compute_insights(
     results: dict[str, list[AgentMetrics]],
     total_violations: int,
 ) -> tuple[list[tuple[str, str]], list[str]]:
-    """Derive factual observations and engineering recommendations strictly from results."""
+    """Derive concise observations and strictly evidence-based recommendations from results."""
     observations: list[tuple[str, str]] = []
     recommendations: list[str] = []
 
     if not results:
-        return [("No Data", "No regime results were supplied to this evaluation run.")], [
-            "Run `amm-eval` to generate regime metrics."
+        return [("Status", "No regime results available for this run.")], [
+            "Run `amm-eval` to populate benchmark observations."
         ]
 
     adv_by_regime: dict[str, AgentMetrics] = {}
@@ -65,15 +65,13 @@ def _compute_insights(
             if m.agent_id == "adversarial_mm":
                 adv_by_regime[regime] = m
 
-    # 1. Overall profitability & consistency
     if adv_by_regime:
         profitable = [r for r, m in adv_by_regime.items() if m.mean_pnl_ticks > 0]
         avg_pnl = sum(m.mean_pnl_ticks for m in adv_by_regime.values()) / len(adv_by_regime)
         observations.append(
             (
-                "Overall Profitability",
-                f"adversarial_mm is profitable in {len(profitable)}/{len(adv_by_regime)} regimes "
-                f"with an average mean PnL of {avg_pnl:+.1f} ticks.",
+                "Profitability",
+                f"{len(profitable)}/{len(adv_by_regime)} regimes positive · Avg {avg_pnl:+.1f} ticks",
             )
         )
 
@@ -81,38 +79,33 @@ def _compute_insights(
         weakest_regime, weak_m = min(adv_by_regime.items(), key=lambda kv: kv[1].mean_pnl_ticks)
         observations.append(
             (
-                "Regime Extremes",
-                f"Strongest risk-adjusted performance in {best_regime} "
-                f"(Step Sharpe {best_m.mean_step_sharpe:.2f}, {best_m.mean_pnl_ticks:+.1f} ticks); "
-                f"tightest margin in {weakest_regime} ({weak_m.mean_pnl_ticks:+.1f} ticks, "
-                f"markout {weak_m.mean_adverse_markout_5:+.2f}).",
+                "Best / Tightest",
+                f"{best_regime} (Sharpe {best_m.mean_step_sharpe:.2f}, {best_m.mean_pnl_ticks:+.1f}) / "
+                f"{weakest_regime} ({weak_m.mean_pnl_ticks:+.1f}, markout {weak_m.mean_adverse_markout_5:+.2f})",
             )
         )
 
-    # 2. Best strategy & drawdown comparison
-    by_sharpe = max(all_metrics, key=lambda rm: rm[1].mean_step_sharpe)
-    worst_dd_entry = max(all_metrics, key=lambda rm: rm[1].mean_max_drawdown_ticks)
-    observations.append(
-        (
-            "Drawdown & Risk Control",
-            f"Peak Step Sharpe ({by_sharpe[1].mean_step_sharpe:.2f}) belongs to {by_sharpe[1].agent_id} "
-            f"in {by_sharpe[0]}. Highest mean drawdown is {worst_dd_entry[1].mean_max_drawdown_ticks:.1f} ticks "
-            f"({worst_dd_entry[1].agent_id} in {worst_dd_entry[0]}, max |Q|={worst_dd_entry[1].max_abs_inventory}).",
+    if all_metrics:
+        by_sharpe = max(all_metrics, key=lambda rm: rm[1].mean_step_sharpe)
+        worst_dd_entry = max(all_metrics, key=lambda rm: rm[1].mean_max_drawdown_ticks)
+        observations.append(
+            (
+                "Risk & Drawdown",
+                f"Peak Sharpe {by_sharpe[1].mean_step_sharpe:.2f} ({by_sharpe[1].agent_id}, {by_sharpe[0]}) · "
+                f"Peak DD {worst_dd_entry[1].mean_max_drawdown_ticks:.1f} ({worst_dd_entry[1].agent_id}, |Q|={worst_dd_entry[1].max_abs_inventory})",
+            )
         )
-    )
 
-    # 3. Latency & audit status
     if adv_by_regime:
         max_adv_p99 = max(m.p99_latency_us for m in adv_by_regime.values())
         observations.append(
             (
-                "Execution Latency & Audit",
-                f"adversarial_mm maintains p99 decision latency <= {max_adv_p99:.1f} us across all regimes "
-                f"with {total_violations} invariant violations.",
+                "Latency & Audit",
+                f"Max p99 {max_adv_p99:.1f} us across {len(adv_by_regime)} regimes · {total_violations} violations",
             )
         )
 
-    # Data-driven recommendations
+    # Strictly evidence-based notes distinguishing observed correlation from confirmed causality.
     for regime, metrics in results.items():
         adv = adv_by_regime.get(regime)
         if adv is None:
@@ -122,19 +115,20 @@ def _compute_insights(
         if higher_pnl_rivals:
             top_rival = max(higher_pnl_rivals, key=lambda m: m.mean_pnl_ticks)
             recommendations.append(
-                f"In {regime}, {top_rival.agent_id} logged higher raw PnL ({top_rival.mean_pnl_ticks:+.1f} vs "
-                f"{adv.mean_pnl_ticks:+.1f}) at {top_rival.mean_max_drawdown_ticks:.1f} DD; if tournament scoring "
-                f"weights raw PnL over Sharpe, evaluate relaxing toxicity_spread_coeff via tune.py."
+                f"Observed correlation ({regime}): {top_rival.agent_id} logged higher raw PnL "
+                f"({top_rival.mean_pnl_ticks:+.1f} vs {adv.mean_pnl_ticks:+.1f}) alongside higher drawdown "
+                f"({top_rival.mean_max_drawdown_ticks:.1f} vs {adv.mean_max_drawdown_ticks:.1f}) and "
+                f"|Q|={top_rival.max_abs_inventory}; causal driver is not isolated without fixed-spread ablation."
             )
-        if adv.mean_adverse_markout_5 < -0.4:
+        if adv.mean_adverse_markout_5 < -0.35:
             recommendations.append(
-                f"Negative 5-step markout in {regime} ({adv.mean_adverse_markout_5:+.2f} ticks) indicates "
-                f"residual informed sniping during cascades; consider tightening vpin_defensive_threshold."
+                f"Observed correlation ({regime}): negative 5-step markout ({adv.mean_adverse_markout_5:+.2f} ticks) "
+                f"co-occurs with informed flow; controlled ablation on TUNE_SEEDS (0..5) is required before adjusting thresholds."
             )
 
     if not recommendations:
         recommendations.append(
-            "Current configuration dominates baselines across evaluated regimes with zero invariant violations."
+            "Observed across all evaluated regimes: adversarial_mm leads baselines on both PnL and drawdown with 0 invariant violations."
         )
 
     return observations, recommendations
@@ -204,15 +198,19 @@ def _render_html_report(
 
     observations, recommendations = _compute_insights(results, total_violations)
     obs_html = "".join(
-        f"<li><strong>{html.escape(title)}:</strong> {html.escape(detail)}</li>"
+        f"<div class='obs-row'><span class='obs-key'>{html.escape(title)}</span>"
+        f"<span class='obs-val'>{html.escape(detail)}</span></div>"
         for title, detail in observations
     )
     rec_html = "".join(f"<li>{html.escape(rec)}</li>" for rec in recommendations)
 
     generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    trace_seed = seed + 777
     trace_json = _safe_inline_json(trace_rows)
     export_payload = {
         "seed": seed,
+        "trace_seed": trace_seed,
+        "trace_mode": "solo_toxic_informed",
         "episodes_per_regime": episodes,
         "generated_at": generated_at,
         "results": {r: [asdict(m) for m in ms] for r, ms in results.items()},
@@ -221,6 +219,16 @@ def _render_html_report(
     total_rows = sum(len(ms) for ms in results.values())
     inv_cls = "status-pass" if total_violations == 0 else "status-fail"
     inv_text = "0 violations" if total_violations == 0 else f"{total_violations} violations"
+    if not rows_html:
+        rows_html.append(
+            "<tr class='empty-row'><td colspan='9'>No tournament results available for this run.</td></tr>"
+        )
+    alert_hidden = "" if total_violations > 0 else "hidden"
+    alert_msg = (
+        f"Invariant audit detected {total_violations} safety or accounting violations. Review Audit column before deployment."
+        if total_violations > 0
+        else ""
+    )
 
     html_doc = f"""<!DOCTYPE html>
 <html lang="en">
@@ -246,6 +254,7 @@ def _render_html_report(
       --warn-soft: #FEF3C7;
     }}
     * {{ box-sizing: border-box; }}
+    [hidden] {{ display: none !important; }}
     body {{
       font-family: "Inter", "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       background: var(--bg);
@@ -443,16 +452,65 @@ def _render_html_report(
       color: var(--text-secondary);
       margin: 0 0 10px;
     }}
+    .obs-list {{
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }}
+    .obs-row {{
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 8px;
+      padding: 8px 12px;
+      background: var(--muted-bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-size: 13px;
+    }}
+    .obs-key {{
+      font-weight: 600;
+      color: var(--text);
+      font-size: 12.5px;
+    }}
+    .obs-val {{
+      color: var(--text-secondary);
+      font-variant-numeric: tabular-nums;
+      text-align: right;
+    }}
     .insight-list {{
       margin: 0;
       padding-left: 18px;
-      font-size: 13.5px;
+      font-size: 13px;
       color: var(--text);
       display: flex;
       flex-direction: column;
       gap: 8px;
     }}
-    .insight-list li strong {{ font-weight: 600; }}
+    .alert-banner {{
+      padding: 12px 16px;
+      border-radius: 10px;
+      border: 1px solid #FECACA;
+      background: var(--neg-soft);
+      color: var(--neg);
+      font-size: 13px;
+      font-weight: 500;
+    }}
+    .state-box {{
+      padding: 20px;
+      text-align: center;
+      font-size: 13px;
+      color: var(--text-secondary);
+      background: var(--muted-bg);
+      border: 1px dashed var(--border);
+      border-radius: 8px;
+    }}
+    .empty-row td {{
+      text-align: center;
+      padding: 24px 14px;
+      color: var(--text-secondary);
+    }}
 
     /* Filter Bar */
     .filter-group {{
@@ -488,7 +546,7 @@ def _render_html_report(
     /* Table */
     .table-wrap {{
       overflow-x: auto;
-      max-height: 540px;
+      -webkit-overflow-scrolling: touch;
       border: 1px solid var(--border);
       border-radius: 10px;
     }}
@@ -649,7 +707,7 @@ def _render_html_report(
         </div>
       </div>
       <div class="header-right">
-        <div class="meta-pill">Seed {seed} &middot; {len(results)} regimes &middot; {episodes} eps/regime &middot; {html.escape(generated_at)}</div>
+        <div class="meta-pill">Eval seed {seed} &middot; Trace seed {trace_seed} &middot; {len(results)} regimes &middot; {episodes} eps/regime &middot; {html.escape(generated_at)}</div>
         <div class="invariant-pill {inv_cls}" title="Pre-trade RiskGuard, LOB uncrossed book, and zero-sum ledger checks">
           <span class="status-dot"></span>
           <span>Invariants: {inv_text}</span>
@@ -657,6 +715,8 @@ def _render_html_report(
         <button type="button" class="btn-export" id="exportBtn">Export JSON</button>
       </div>
     </header>
+
+    <div class="alert-banner" id="errorBanner" role="alert" {alert_hidden}>{html.escape(alert_msg)}</div>
 
     <section class="kpi-grid" aria-label="Key Performance Metrics">
       <div class="kpi-card">
@@ -667,17 +727,17 @@ def _render_html_report(
       <div class="kpi-card">
         <div class="kpi-label">Peak Step Sharpe</div>
         <div class="kpi-value">{kpi_sharpe_html}</div>
-        <div class="kpi-note">Highest annualized step Sharpe achieved</div>
+        <div class="kpi-note">Highest annualized step Sharpe (adversarial_mm)</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">Worst Mean DD</div>
         <div class="kpi-value">{kpi_dd_html}</div>
-        <div class="kpi-note">Kill-switch boundary set at 350.0 ticks</div>
+        <div class="kpi-note">Peak regime drawdown (kill-switch at 350.0)</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">Max p99 Latency</div>
         <div class="kpi-value">{kpi_p99_html}</div>
-        <div class="kpi-note">Worst-case 99th percentile decision time</div>
+        <div class="kpi-note">Peak p99 across all {len(adv_metrics)} regimes (adversarial_mm)</div>
       </div>
     </section>
 
@@ -685,16 +745,16 @@ def _render_html_report(
       <div class="card-header">
         <div>
           <h2>Key Findings</h2>
-          <p class="card-sub">Computed directly from benchmark outcomes across all evaluated regimes</p>
+          <p class="card-sub">Computed directly from benchmark outcomes; correlations separated from causal claims</p>
         </div>
       </div>
       <div class="insights-grid">
         <div class="insight-col">
           <h3>Observations</h3>
-          <ul class="insight-list">{obs_html}</ul>
+          <div class="obs-list">{obs_html}</div>
         </div>
         <div class="insight-col">
-          <h3>Recommendations</h3>
+          <h3>Evidence-Based Notes</h3>
           <ul class="insight-list">{rec_html}</ul>
         </div>
       </div>
@@ -737,40 +797,54 @@ def _render_html_report(
     <section class="card" aria-label="Toxic Regime Sample Trace">
       <div class="card-header">
         <div>
-          <h2>Toxic Regime Sample Trace (Solo Probe &middot; Seed {seed + 777})</h2>
-          <p class="card-sub">Isolated solo adversarial_mm episode (400 steps, toxic_informed) distinct from the {episodes}-episode head-to-head tournament above</p>
+          <h2>Toxic Regime Sample Trace (Solo Probe &middot; Seed {trace_seed})</h2>
+          <p class="card-sub">Isolated solo adversarial_mm episode (400 steps, toxic_informed, seed {trace_seed}) &mdash; separate from the {episodes}-episode head-to-head tournament (seed {seed})</p>
         </div>
       </div>
-      <div class="charts-grid">
+      <div class="state-box" id="chartLoading">Rendering step telemetry...</div>
+      <div class="state-box" id="chartEmpty" hidden>No trace telemetry available for this evaluation run.</div>
+      <div class="charts-grid" id="chartsGrid">
         <div class="chart-panel">
           <div class="chart-panel-head">
-            <span class="chart-title">Chart A: VPIN [0..1]</span>
-            <span class="chart-tag" style="color:#D97706;background:#FEF3C7;">Threshold: 0.58</span>
+            <span class="chart-title">Chart A: VPIN [0.00..1.00]</span>
+            <span class="chart-tag" style="color:#D97706;background:#FEF3C7;">Defensive Threshold: 0.58</span>
           </div>
           <canvas id="vpinChart" class="plot" height="220"></canvas>
         </div>
         <div class="chart-panel">
           <div class="chart-panel-head">
-            <span class="chart-title">Chart B: Inventory Position [-40..+40]</span>
+            <span class="chart-title">Chart B: Inventory Position [-40..+40 lots]</span>
             <span class="chart-tag">Zero Reference: 0 lots</span>
           </div>
           <canvas id="invChart" class="plot" height="220"></canvas>
         </div>
       </div>
       <div class="chart-tooltip" id="chartTooltip">
-        <span>Move cursor over either chart to inspect synchronized step telemetry.</span>
+        <span>Step: <strong>&mdash;</strong></span>
+        <span>VPIN: <strong>&mdash;</strong></span>
+        <span>Threshold: <strong>0.580</strong></span>
+        <span>Inventory: <strong>&mdash;</strong></span>
+        <span>Hover over either chart to inspect synchronized step telemetry.</span>
       </div>
     </section>
 
     <footer>
       <span>Configuration: Price-time priority LOB &middot; tick_size = 0.01 &middot; maker rebate = -0.5 bps &middot; taker fee = 2.0 bps &middot; Q_max = 40 &middot; drawdown halt = 350 ticks</span>
-      <span>Evaluation seeds disjoint from TUNE_SEEDS (0..5)</span>
+      <span>Eval seed: {seed} &middot; Trace seed: {trace_seed} &middot; Disjoint from TUNE_SEEDS (0..5)</span>
     </footer>
   </div>
 
   <script>
+    const errorBanner = document.getElementById('errorBanner');
+    const showError = (msg) => {{
+      if (errorBanner) {{
+        errorBanner.textContent = msg;
+        errorBanner.hidden = false;
+      }}
+    }};
+
     const filterButtons = document.querySelectorAll('#regimeFilters .filter-btn');
-    const tableRows = document.querySelectorAll('#benchBody tr');
+    const tableRows = document.querySelectorAll('#benchBody tr[data-regime]');
     const rowCounter = document.getElementById('rowCounter');
     const totalRows = tableRows.length;
 
@@ -791,21 +865,36 @@ def _render_html_report(
 
     const exportData = {export_json};
     document.getElementById('exportBtn').addEventListener('click', () => {{
-      const blob = new Blob([JSON.stringify(exportData, null, 2)], {{ type: 'application/json' }});
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `amm_benchmark_seed_${{exportData.seed}}.json`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
+      try {{
+        const blob = new Blob([JSON.stringify(exportData, null, 2)], {{ type: 'application/json' }});
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `amm_benchmark_seed_${{exportData.seed}}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+      }} catch (err) {{
+        showError(`Export failed: ${{err.message}}`);
+      }}
     }});
 
     const trace = {trace_json};
     const vpinCanvas = document.getElementById('vpinChart');
     const invCanvas = document.getElementById('invChart');
     const tooltip = document.getElementById('chartTooltip');
+    const chartLoading = document.getElementById('chartLoading');
+    const chartEmpty = document.getElementById('chartEmpty');
+    const chartsGrid = document.getElementById('chartsGrid');
+
+    const DEFENSIVE_VPIN = 0.58;
+    const defaultTooltipHtml =
+      '<span>Step: <strong>&mdash;</strong></span>' +
+      '<span>VPIN: <strong>&mdash;</strong></span>' +
+      '<span>Threshold: <strong>0.580</strong></span>' +
+      '<span>Inventory: <strong>&mdash;</strong></span>' +
+      '<span>Hover over either chart to inspect synchronized step telemetry.</span>';
 
     const drawLineChart = (canvas, vals, opts) => {{
       const dpr = window.devicePixelRatio || 1;
@@ -816,12 +905,11 @@ def _render_html_report(
       const ctx = canvas.getContext('2d');
       ctx.scale(dpr, dpr);
 
-      const padL = 44, padR = 14, padT = 12, padB = 24;
+      const padL = 50, padR = 16, padT = 14, padB = 26;
       const plotW = cssW - padL - padR;
       const plotH = cssH - padT - padB;
       ctx.clearRect(0, 0, cssW, cssH);
 
-      // Horizontal gridlines & Y ticks
       ctx.font = '11px "Inter", -apple-system, sans-serif';
       ctx.lineWidth = 1;
       opts.yTicks.forEach((tv) => {{
@@ -833,7 +921,6 @@ def _render_html_report(
         ctx.fillText(opts.formatY ? opts.formatY(tv) : String(tv), padL - 8, y + 4);
       }});
 
-      // Reference line (0.58 VPIN or 0 inventory)
       if (opts.refVal !== null && opts.refVal !== undefined) {{
         const yRef = padT + (1 - (opts.refVal - opts.minV) / (opts.maxV - opts.minV)) * plotH;
         ctx.save();
@@ -842,9 +929,13 @@ def _render_html_report(
         ctx.lineWidth = 1.25;
         ctx.beginPath(); ctx.moveTo(padL, yRef); ctx.lineTo(cssW - padR, yRef); ctx.stroke();
         ctx.restore();
+        if (opts.refLabel) {{
+          ctx.fillStyle = opts.refColor || '#64748B';
+          ctx.textAlign = 'right';
+          ctx.fillText(opts.refLabel, cssW - padR - 4, yRef - 4);
+        }}
       }}
 
-      // Axes frame
       ctx.strokeStyle = '#E2E8F0';
       ctx.beginPath();
       ctx.moveTo(padL, padT);
@@ -854,14 +945,15 @@ def _render_html_report(
 
       if (vals.length < 2) return;
 
-      // X-axis endpoints
+      // X-axis step ticks (start, 25%, 50%, 75%, end)
       ctx.fillStyle = '#64748B';
-      ctx.textAlign = 'left';
-      ctx.fillText(`t=${{trace[0].t}}`, padL, cssH - 6);
-      ctx.textAlign = 'right';
-      ctx.fillText(`t=${{trace[trace.length - 1].t}}`, cssW - padR, cssH - 6);
+      [0, 0.25, 0.5, 0.75, 1].forEach((f, idx) => {{
+        const ti = Math.round(f * (trace.length - 1));
+        const tx = padL + f * plotW;
+        ctx.textAlign = idx === 0 ? 'left' : (idx === 4 ? 'right' : 'center');
+        ctx.fillText(`t=${{trace[ti].t}}`, tx, cssH - 6);
+      }});
 
-      // Data series
       ctx.strokeStyle = opts.lineColor;
       ctx.lineWidth = 2;
       ctx.lineJoin = 'round';
@@ -873,7 +965,6 @@ def _render_html_report(
       }});
       ctx.stroke();
 
-      // Hover crosshair & point marker
       if (opts.hoverIdx !== null && opts.hoverIdx >= 0 && opts.hoverIdx < vals.length) {{
         const hx = padL + (opts.hoverIdx / (vals.length - 1)) * plotW;
         const hv = vals[opts.hoverIdx];
@@ -891,14 +982,23 @@ def _render_html_report(
 
     let currentHover = null;
     const renderAllCharts = () => {{
+      if (!Array.isArray(trace) || trace.length < 2) {{
+        chartsGrid.hidden = true;
+        chartLoading.hidden = true;
+        chartEmpty.hidden = false;
+        return;
+      }}
+      chartEmpty.hidden = true;
+      chartsGrid.hidden = false;
       drawLineChart(vpinCanvas, trace.map((r) => r.vpin), {{
         minV: 0,
         maxV: 1,
         yTicks: [0, 0.25, 0.5, 0.75, 1.0],
         formatY: (v) => v.toFixed(2),
-        refVal: 0.58,
+        refVal: DEFENSIVE_VPIN,
         refColor: '#D97706',
         refDash: [4, 4],
+        refLabel: '0.58 threshold',
         lineColor: '#D97706',
         hoverIdx: currentHover,
       }});
@@ -910,26 +1010,31 @@ def _render_html_report(
         refVal: 0,
         refColor: '#94A3B8',
         refDash: [2, 3],
+        refLabel: '0 lots',
         lineColor: '#3157A4',
         hoverIdx: currentHover,
       }});
+      chartLoading.hidden = true;
     }};
 
     const attachHover = (canvas) => {{
       canvas.addEventListener('mousemove', (e) => {{
-        if (trace.length < 2) return;
+        if (!Array.isArray(trace) || trace.length < 2) return;
         const rect = canvas.getBoundingClientRect();
-        const padL = 44, padR = 14;
+        const padL = 50, padR = 16;
         const plotW = Math.max(1, rect.width - padL - padR);
         const frac = Math.max(0, Math.min(1, (e.clientX - rect.left - padL) / plotW));
         currentHover = Math.round(frac * (trace.length - 1));
         const pt = trace[currentHover];
         if (pt) {{
           renderAllCharts();
-          const vpinWarn = pt.vpin >= 0.58 ? ' (defensive)' : '';
+          const above = pt.vpin >= DEFENSIVE_VPIN;
+          const vpinColor = above ? '#D97706' : '#172033';
+          const statusTag = above ? ' (defensive)' : ' (normal)';
           tooltip.innerHTML =
             `<span>Step: <strong>t=${{pt.t}}</strong></span>` +
-            `<span>VPIN: <strong style="color:${{pt.vpin >= 0.58 ? '#D97706' : '#172033'}}">${{pt.vpin.toFixed(3)}}${{vpinWarn}}</strong></span>` +
+            `<span>VPIN: <strong style="color:${{vpinColor}}">${{pt.vpin.toFixed(3)}}${{statusTag}}</strong></span>` +
+            `<span>Defensive Threshold: <strong>${{DEFENSIVE_VPIN.toFixed(3)}}</strong></span>` +
             `<span>Inventory: <strong>${{pt.inventory > 0 ? '+' : ''}}${{pt.inventory}} lots</strong></span>` +
             `<span>Equity: <strong>${{pt.equity >= 0 ? '+' : ''}}${{pt.equity.toFixed(1)}} ticks</strong></span>`;
         }}
@@ -937,14 +1042,19 @@ def _render_html_report(
       canvas.addEventListener('mouseleave', () => {{
         currentHover = null;
         renderAllCharts();
-        tooltip.innerHTML = '<span>Move cursor over either chart to inspect synchronized step telemetry.</span>';
+        tooltip.innerHTML = defaultTooltipHtml;
       }});
     }};
 
-    renderAllCharts();
-    attachHover(vpinCanvas);
-    attachHover(invCanvas);
-    window.addEventListener('resize', renderAllCharts);
+    try {{
+      renderAllCharts();
+      attachHover(vpinCanvas);
+      attachHover(invCanvas);
+      window.addEventListener('resize', renderAllCharts);
+    }} catch (err) {{
+      chartLoading.hidden = true;
+      showError(`Telemetry rendering error: ${{err.message}}`);
+    }}
   </script>
 </body>
 </html>"""

@@ -98,6 +98,9 @@ def test_dashboard_distinguishes_missing_metrics_from_zero(tmp_path: Path) -> No
     html_txt = out.read_text(encoding="utf-8")
     assert "N/A" in html_txt
     assert "+0.0" not in html_txt
+    assert "No tournament results available for this run." in html_txt
+    assert "Showing 0 of 0 rows" in html_txt
+    assert "[hidden] { display: none !important; }" in html_txt
 
 
 def test_stp_cancel_does_not_inflate_spoof_cancel_count() -> None:
