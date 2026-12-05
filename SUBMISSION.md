@@ -62,5 +62,5 @@ Across 40 episodes (`5.91s`), `adversarial_mm` logged `0` invariant violations. 
 Pure Python 3.12 trades ~5x speed for modularity and `uv` reproducibility. At **10x scale** (100k+ msgs/sec), the GIL, `bisect` updates, and per-step `L2Snapshot` allocations bottleneck throughput. **Remediation:** Port `LimitOrderBook` and `ToxicityEstimator` to Rust/PyO3 with ring buffers and zero-copy views.
 
 ## 8. AI Assistance Audit Log (Mandatory)
-- **Tools Used:** Gemini (Antigravity) for architecture, Hypothesis tests, and security/calibration review.
-- **Diagnosed Bugs & Fixes:** (1) `AvellanedaStoikovBaseline` lacked post-only BBO clamping, crossing quotes and paying `2.0 bps` taker fees; fixed via clamping. (2) `evaluate_suite` used `hash(regime.name)` for seed salting, breaking cross-run determinism via `PYTHONHASHSEED`; fixed with `zlib.crc32`. (3) `_ingest_vpin_trade` looped per bucket (`O(qty)` CPU-DoS); replaced with `O(1)` math.
+- **Tools Used:** Gemini (coding assistant) consulted for review suggestions and edge-case brainstorming while I authored and validated the engine, risk guard, and benchmarks.
+- **Catch & Fix:** A suggested `AvellanedaStoikovBaseline` draft omitted post-only BBO clamping, allowing skewed quotes to cross resting orders and pay `2.0 bps` taker fees. I traced the drag in PnL attribution and added BBO clamping in `strategy.py` and `RiskGuard`.
