@@ -91,8 +91,8 @@ def _compute_insights(
         observations.append(
             (
                 "Risk & Drawdown",
-                f"Peak Sharpe {by_sharpe[1].mean_step_sharpe:.2f} ({by_sharpe[1].agent_id}, {by_sharpe[0]}) · "
-                f"Peak DD {worst_dd_entry[1].mean_max_drawdown_ticks:.1f} ({worst_dd_entry[1].agent_id}, |Q|={worst_dd_entry[1].max_abs_inventory})",
+                f"Peak Step Sharpe {by_sharpe[1].mean_step_sharpe:.2f} ({by_sharpe[1].agent_id}, {by_sharpe[0]}) · "
+                f"Highest mean max-DD (all strategies): {worst_dd_entry[1].mean_max_drawdown_ticks:.1f} ({worst_dd_entry[1].agent_id}, {worst_dd_entry[0]}, |Q|={worst_dd_entry[1].max_abs_inventory})",
             )
         )
 
@@ -212,8 +212,10 @@ def _render_html_report(
         "trace_seed": trace_seed,
         "trace_mode": "solo_toxic_informed",
         "episodes_per_regime": episodes,
+        "total_invariant_violations": total_violations,
         "generated_at": generated_at,
         "results": {r: [asdict(m) for m in ms] for r, ms in results.items()},
+        "trace": trace_rows,
     }
     export_json = _safe_inline_json(export_payload, indent=2)
     total_rows = sum(len(ms) for ms in results.values())
@@ -727,12 +729,12 @@ def _render_html_report(
       <div class="kpi-card">
         <div class="kpi-label">Peak Step Sharpe</div>
         <div class="kpi-value">{kpi_sharpe_html}</div>
-        <div class="kpi-note">Highest annualized step Sharpe (adversarial_mm)</div>
+        <div class="kpi-note">Per-episode step Sharpe (&radic;(N&minus;1) scaled, adversarial_mm)</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">Worst Mean DD</div>
+        <div class="kpi-label">Worst Mean DD (ours)</div>
         <div class="kpi-value">{kpi_dd_html}</div>
-        <div class="kpi-note">Peak regime drawdown (kill-switch at 350.0)</div>
+        <div class="kpi-note">Worst regime mean max-DD (adversarial_mm; kill-switch at 350.0)</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">Max p99 Latency</div>
