@@ -17,7 +17,7 @@ docker-build:
 	docker build -t yubi-amm:latest .
 
 docker-run: docker-build
-	docker run --rm yubi-amm:latest
+	docker run --rm -v "$(CURDIR)/reports:/app/reports" yubi-amm:latest
 
 clean:
 	rm -rf .pytest_cache .hypothesis dist build reports

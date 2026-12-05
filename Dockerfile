@@ -2,7 +2,7 @@ FROM python:3.12.4-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    UV_SYSTEM_PYTHON=1
+    PATH="/app/.venv/bin:$PATH"
 
 RUN groupadd --system appuser && useradd --system --gid appuser --create-home appuser
 
@@ -14,8 +14,10 @@ COPY pyproject.toml uv.lock README.md ./
 COPY src ./src
 COPY tests ./tests
 
-RUN uv sync --frozen --no-cache && chown -R appuser:appuser /app
+RUN uv sync --frozen --no-cache --no-editable \
+    && mkdir -p /app/reports \
+    && chown -R appuser:appuser /app
 
 USER appuser
 
-CMD ["sh", "-c", "uv run --frozen pytest && uv run --frozen amm-eval"]
+CMD ["sh", "-c", "pytest -v && amm-eval"]

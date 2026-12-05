@@ -1,0 +1,11 @@
+services:
+  amm-eval:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: yubi-amm:latest
+    container_name: yubi-amm-runner
+    volumes:
+      - ./reports:/app/reports
+    environment:
+      - PYTHONUNBUFFERED=1

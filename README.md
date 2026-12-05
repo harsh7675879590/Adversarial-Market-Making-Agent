@@ -52,7 +52,11 @@ Or via `Makefile` (when `make` is installed): `make run`, `make test`, `make tun
 
 ### Docker (start Docker Desktop first)
 ```powershell
-docker build -t yubi-amm:latest .; if ($?) { docker run --rm yubi-amm:latest }
+docker build -t yubi-amm:latest .; if ($?) { docker run --rm -v "${PWD}/reports:/app/reports" yubi-amm:latest }
+```
+Or with Docker Compose (mounts `./reports` automatically):
+```powershell
+docker compose up --build --abort-on-container-exit
 ```
 
 ### Connecting Yubi’s Live Tournament API
