@@ -1,63 +1,109 @@
-# Adversarial Market-Making Agent (Problem 3)
+# Adversarial Market-Making Agent
 
-**Yubi Engineering Campus Challenge — Problem Statement 3**
+Submission for **Yubi Engineering Campus Challenge — Problem 3**.
 
-A deterministic, low-latency market-making agent combining Avellaneda–Stoikov inventory-risk quoting with real-time order-flow toxicity defenses (**VPIN**, **L1+Trade OFI**, **post-fill adverse markout tracking**, and **spoof/cancel-burst dampening**), wrapped in a hard pre-trade `RiskGuard` and a fail-safe `TournamentAdapter`.
+An automated market-making agent and deterministic price-time priority Limit Order Book simulator designed to quote two-sided markets profitably under adverse selection, informed sniping, cascade sweeps, and quote-stuffing/spoofing.
 
----
+## Architecture Overview
+
+```text
+  L2Snapshot + Tape + Fills + Cancel/Trade Ratio
+                        │
+                        ▼
+        ┌───────────────────────────────┐
+        │      ToxicityEstimator        │  EWMA vol, L1+trade OFI, volume-bucketed VPIN,
+        └───────────────┬───────────────┘  4-step post-fill markout, spoof dampening
+                        │
+                        ▼
+        ┌───────────────────────────────┐
+        │    AdversarialMarketMaker     │  Non-linear Avellaneda-Stoikov skew,
+        └───────────────┬───────────────┘  asymmetric spread widening, VPIN halt
+                        │
+                        ▼
+        ┌───────────────────────────────┐
+        │          RiskGuard            │  Hard inventory cap, NaN/inf drop, collar,
+        └───────────────┬───────────────┘  post-only clamp, sticky drawdown halt
+                        │
+                        ▼
+         LimitOrderBook / TournamentAdapter
+```
+
+### Core Design Choices
+- **Integer ticks and lots:** All prices and sizes in the LOB and ledger use integer ticks (`tick_size = 0.01`) and lots to prevent floating-point drift in matching and accounting.
+- **No oracle leakage:** Strategies implement `MarketMakerStrategy` (`src/amm/types.py`) and only receive public `L2Snapshot`, trade tape, own fills, inventory, equity, and cancel-to-trade ratio—never the simulator's latent fundamental price.
+- **Independent risk boundary:** `RiskGuard` (`src/amm/risk.py`) sanitizes every `QuoteIntent` outside the strategy, guaranteeing $|q_t \pm \text{qty}| \le Q_{\max}$, `bid < ask`, post-only touch safety, finite bounds, and drawdown kill-switch flattening even under buggy or adversarial strategy outputs.
+- **Disjoint tune/eval seeds:** Parameter calibration (`benchmarks/tune.py`) runs strictly on `TUNE_SEEDS` (`0..5`), while evaluation defaults to `EVAL_BASE_SEED = 1000` with explicit overlap assertions.
 
 ## Repository Layout
 
 ```text
 .
-├── README.md                  # Architecture overview and one-command execution
-├── SUBMISSION.md              # Concise <=800-word technical report (Yubi template)
-├── Dockerfile                 # Reproducible container definition (Python 3.12.4 + uv)
-├── Makefile                   # `make run`, `make test`, `make tune`, `make docker-run`
-├── pyproject.toml             # Pinned project metadata & dependencies
-├── uv.lock                    # Exact locked dependency graph
-├── .github/workflows/ci.yml   # Automated CI workflow
-├── benchmarks/tune.py         # Grid search strictly on disjoint TUNE_SEEDS (0..5)
+├── README.md                  # Architecture, setup, and run commands
+├── SUBMISSION.md              # Technical write-up (<= 800 words, Yubi template)
+├── Dockerfile                 # Non-root Python 3.12.4 container image
+├── compose.yaml               # Service config mounting ./reports -> /app/reports
+├── Makefile                   # Convenience targets for Unix environments
+├── pyproject.toml             # Pinned dependencies (numpy, pytest, hypothesis)
+├── uv.lock                    # Locked dependency graph
+├── .github/workflows/ci.yml   # Automated CI pipeline
+├── benchmarks/tune.py         # Grid search on TUNE_SEEDS (0..5) only
 ├── src/amm/
-│   ├── types.py               # Integer-tick/lot domain types & MarketMakerStrategy protocol
-│   ├── lob.py                 # Deterministic FIFO Limit Order Book + Self-Trade Prevention
-│   ├── risk.py                # Pre-trade RiskGuard (inventory, NaN/inf, collar, post-only, drawdown)
-│   ├── toxicity.py            # EWMA volatility, OFI, VPIN, markout, and spoof estimator
+│   ├── types.py               # Tick/lot types, configs, MarketMakerStrategy protocol
+│   ├── lob.py                 # FIFO price-time LOB, cancel-resting STP, agent ledgers
+│   ├── risk.py                # Pre-trade RiskGuard safety layer
+│   ├── toxicity.py            # Volatility, OFI, O(1) VPIN, markout, spoof estimator
 │   ├── strategy.py            # AdversarialMarketMaker + Pure A-S & Naive baselines
-│   ├── adversaries.py         # Noise, informed sniper, cascade sweeper, spoofer, OOS regimes
-│   ├── simulator.py           # Head-to-head tournament runner, 95% CI metrics, zero-sum checks
-│   ├── adapter.py             # TournamentAdapter + strict parse_observation + fail-safe AgentRunner
-│   └── cli.py                 # One-command CLI evaluator + JSON/HTML report generator
+│   ├── adversaries.py         # Noise, informed sniper, cascade sweeper, spoofer, OOS
+│   ├── simulator.py           # Head-to-head runner, 95% CI, zero-sum checks
+│   ├── adapter.py             # TournamentAdapter, parse_observation, AgentRunner
+│   └── cli.py                 # `amm-eval` CLI + JSON & HTML tear-sheet generator
 └── tests/
-    ├── test_lob.py
+    ├── test_lob.py            # Matching priority, STP, accounting identity
     ├── test_strategy_and_risk.py
-    ├── test_invariants_property.py
-    └── test_adapter.py
+    ├── test_invariants_property.py  # Hypothesis fuzzing, evil strategy, replay
+    ├── test_adapter.py        # Malformed/crossed/stale feed recovery
+    └── test_security.py       # VPIN O(1) DoS, NaN/inf, XSS escaping, exception isolation
 ```
 
----
+## Quick Start
 
-## One-Command Execution
-
-### Windows PowerShell (executes in ~10 seconds)
+### Windows PowerShell
 ```powershell
 uv sync --frozen; if ($?) { uv run --frozen pytest -v }; if ($?) { uv run --frozen amm-eval }
 ```
 
-### Linux / macOS / CI (`bash`)
+### Linux / macOS
 ```bash
 uv run --frozen pytest -v && uv run --frozen amm-eval
 ```
-Or via `Makefile` (when `make` is installed): `make run`, `make test`, `make tune` (parameter grid search on `TUNE_SEEDS` only).
+With `make` installed: `make run`, `make test`, or `make tune`.
 
-### Docker (start Docker Desktop first)
+### Docker / Compose
+Ensure Docker Desktop is running, then run:
+```powershell
+docker compose up --build --abort-on-container-exit; if ($?) { docker compose down }
+```
+Or via plain Docker CLI with the `./reports` bind mount:
 ```powershell
 docker build -t yubi-amm:latest .; if ($?) { docker run --rm -v "${PWD}/reports:/app/reports" yubi-amm:latest }
 ```
-Or with Docker Compose (mounts `./reports` automatically):
-```powershell
-docker compose up --build --abort-on-container-exit
+
+### CLI Options & Outputs
+`amm-eval` finishes in under 20 seconds and accepts `--episodes` (default `8`), `--seed` (default `1000`), and `--report-dir` (default `reports`). Outputs:
+- `reports/benchmark_results.json` — per-regime quantitative metrics and risk audit counters
+- `reports/benchmark_report.html` — self-contained HTML tear-sheet (summary bar, filterable benchmark table, and stacked VPIN/inventory trace)
+
+## Connecting a Live Tournament Feed
+
+Implement `TournamentAdapter` (`poll()` and `send_quotes()`) in [src/amm/adapter.py](src/amm/adapter.py) and drive execution through `AgentRunner`:
+
+```python
+from amm.adapter import AgentRunner, TournamentAdapter
+from amm.strategy import AdversarialMarketMaker
+
+runner = AgentRunner(MyTournamentAdapter(), AdversarialMarketMaker())
+while True:
+    runner.step()
 ```
 
-### Connecting Yubi’s Live Tournament API
-Subclass `TournamentAdapter` in [src/amm/adapter.py](src/amm/adapter.py) (`poll()` and `send_quotes()`) and run `AgentRunner(adapter, AdversarialMarketMaker()).step()`. Malformed, crossed, negative, or stale feeds automatically pull all resting quotes via `parse_observation`.
+`parse_observation` rejects `None`, non-int/boolean prices, negative quantities, crossed books (`best_bid >= best_ask`), `NaN`/`inf` floats, oversized L2 payloads, and backward timestamps; any bad tick or uncaught exception pulls all resting quotes automatically.
