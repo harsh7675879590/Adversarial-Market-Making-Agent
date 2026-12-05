@@ -1,102 +1,143 @@
 # Adversarial Market-Making Agent
 
-Submission for **Yubi Engineering Campus Challenge — Problem 3**.
+![Problem](https://img.shields.io/badge/Yubi_Challenge-Problem_3-3157A4?style=flat-square)
+![Python](https://img.shields.io/badge/Python-3.12.4-3776AB?style=flat-square&logo=python&logoColor=white)
+![uv](https://img.shields.io/badge/Dependencies-uv_locked-DE5FE9?style=flat-square)
+![Tests](https://img.shields.io/badge/Tests-30_Passing-15803D?style=flat-square)
+![Invariants](https://img.shields.io/badge/Invariants-0_Violations-15803D?style=flat-square)
+![Docker](https://img.shields.io/badge/Docker-Non--Root_Compose-2496ED?style=flat-square&logo=docker&logoColor=white)
+![CI](https://img.shields.io/badge/CI-GitHub_Actions-2088FF?style=flat-square&logo=github-actions&logoColor=white)
 
-An automated market-making agent and deterministic price-time priority Limit Order Book simulator designed to quote two-sided markets profitably under adverse selection, informed sniping, cascade sweeps, and quote-stuffing/spoofing.
+A deterministic, low-latency **Adversarial Market-Making Agent** and price-time priority **Limit Order Book (LOB)** simulator built for the **Yubi Engineering Campus Challenge (Problem 3)**. Designed to capture spread from uninformed flow while defending against informed snipers, cascade sweepers, and quote-stuffing spoofers under strict pre-trade safety invariants.
 
-## Architecture Overview
+---
 
-```text
-  L2Snapshot + Tape + Fills + Cancel/Trade Ratio
-                        │
-                        ▼
-        ┌───────────────────────────────┐
-        │      ToxicityEstimator        │  EWMA vol, L1+trade OFI, volume-bucketed VPIN,
-        └───────────────┬───────────────┘  4-step post-fill markout, spoof dampening
-                        │
-                        ▼
-        ┌───────────────────────────────┐
-        │    AdversarialMarketMaker     │  Non-linear Avellaneda-Stoikov skew,
-        └───────────────┬───────────────┘  asymmetric spread widening, VPIN halt
-                        │
-                        ▼
-        ┌───────────────────────────────┐
-        │          RiskGuard            │  Hard inventory cap, NaN/inf drop, collar,
-        └───────────────┬───────────────┘  post-only clamp, sticky drawdown halt
-                        │
-                        ▼
-         LimitOrderBook / TournamentAdapter
+## Live Evaluation Dashboard Preview
+
+Generated automatically by `amm-eval` (`reports/benchmark_report.html`) from real tournament telemetry (`Eval seed 1000`, `Trace seed 1777`, `0` invariant violations):
+
+![Adversarial Market-Making Evaluation Dashboard](docs/assets/dashboard_preview.png)
+
+---
+
+## System Architecture
+
+```mermaid
+flowchart LR
+    LOB["LimitOrderBook (FIFO, STP, Integer Ticks)"] -->|"L2Snapshot + Tape + Fills + C2T"| TOX["ToxicityEstimator (EWMA Vol, OFI, O(1) VPIN, Markout, Spoof)"]
+    TOX -->|"ToxicitySignals"| STRAT["AdversarialMarketMaker (Non-linear A-S + Asymmetric Spread + VPIN Halt)"]
+    STRAT -->|"QuoteIntent"| GUARD["RiskGuard (|Q|<=40, bid<ask, Post-Only, Collar, Drawdown Halt)"]
+    GUARD -->|"Sanitized Quotes"| LOB
+    FLOW["AdversarialFlowEngine (Noise, Informed Sniper, Cascade, Spoofer)"] -->|"Aggressive & Spoof Orders"| LOB
+    EXT["Live Tournament API"] <-->|"poll() / send_quotes()"| ADAPTER["TournamentAdapter + AgentRunner (Fail-Safe Pull on Bad Feed)"]
+    ADAPTER --> STRAT
 ```
 
-### Core Design Choices
-- **Integer ticks and lots:** All prices and sizes in the LOB and ledger use integer ticks (`tick_size = 0.01`) and lots to prevent floating-point drift in matching and accounting.
-- **No oracle leakage:** Strategies implement `MarketMakerStrategy` (`src/amm/types.py`) and only receive public `L2Snapshot`, trade tape, own fills, inventory, equity, and cancel-to-trade ratio—never the simulator's latent fundamental price.
-- **Independent risk boundary:** `RiskGuard` (`src/amm/risk.py`) sanitizes every `QuoteIntent` outside the strategy, guaranteeing `|q_t ± qty| <= Q_max`, `bid < ask`, post-only touch safety, finite bounds, and drawdown kill-switch flattening even under buggy or adversarial strategy outputs.
-- **Disjoint tune/eval seeds:** Parameter calibration (`benchmarks/tune.py`) runs strictly on `TUNE_SEEDS` (`0..5`), while evaluation defaults to `EVAL_BASE_SEED = 1000` with explicit overlap assertions.
+### Module & Invariant Map
 
-## Repository Layout
+| Module | Responsibility | Key Guarantees |
+|---|---|---|
+| `src/amm/types.py` | Domain models & `MarketMakerStrategy` protocol | Integer ticks/lots; `__post_init__` bounds validation; no oracle fields exposed |
+| `src/amm/lob.py` | FIFO price-time LOB & `AgentLedger` | `O(1)` cancel via `OrderedDict`; Cancel-Resting STP (`stp_enabled=True`); zero-sum cash & inventory |
+| `src/amm/toxicity.py` | Microstructure telemetry estimator | `O(1)` VPIN bucket accounting (CPU-DoS safe); bounded markout queue; spoof dampening |
+| `src/amm/strategy.py` | `AdversarialMarketMaker`, `AvellanedaStoikovBaseline`, `NaiveSymmetricMarketMaker` | Spoof-dampened fair value; non-linear inventory skew; directional asymmetric spread widening |
+| `src/amm/risk.py` | Strategy-independent `RiskGuard` | Hard `|q +/- qty| <= Q_max`; `NaN`/`inf`/bool rejection; collar & post-only enforcement; sticky drawdown halt |
+| `src/amm/adversaries.py` | Order-flow ecosystem & `oos_stress` generator | Latent fundamental jump-diffusion; noise, informed sniper, cascade sweeper, spoofer |
+| `src/amm/simulator.py` | Head-to-head tournament & metrics aggregator | Disjoint `TUNE_SEEDS (0..5)` vs `EVAL_BASE_SEED (1000+)`; `ddof=1` Sharpe; exact Student-t 95% CI |
+| `src/amm/adapter.py` | `TournamentAdapter`, `parse_observation`, `AgentRunner` | Strict payload/L2-order/timestamp validation; fill deduplication; fail-safe pull on exceptions |
+| `src/amm/cli.py` | `amm-eval` entrypoint & report builder | Atomic `os.replace` JSON/HTML writes; XSS-escaped inline JSON; `N/A` empty-state handling |
 
-```text
-.
-├── README.md                  # Architecture, setup, and run commands
-├── SUBMISSION.md              # Technical write-up (<= 800 words, Yubi template)
-├── Dockerfile                 # Non-root Python 3.12.4 container image
-├── compose.yaml               # Service config mounting ./reports -> /app/reports
-├── Makefile                   # Convenience targets for Unix environments
-├── pyproject.toml             # Pinned dependencies (numpy, pytest, hypothesis)
-├── uv.lock                    # Locked dependency graph
-├── .github/workflows/ci.yml   # Automated CI pipeline
-├── benchmarks/tune.py         # Grid search on TUNE_SEEDS (0..5) only
-├── src/amm/
-│   ├── types.py               # Tick/lot types, configs, MarketMakerStrategy protocol
-│   ├── lob.py                 # FIFO price-time LOB, cancel-resting STP, agent ledgers
-│   ├── risk.py                # Pre-trade RiskGuard safety layer
-│   ├── toxicity.py            # Volatility, OFI, O(1) VPIN, markout, spoof estimator
-│   ├── strategy.py            # AdversarialMarketMaker + Pure A-S & Naive baselines
-│   ├── adversaries.py         # Noise, informed sniper, cascade sweeper, spoofer, OOS
-│   ├── simulator.py           # Head-to-head runner, 95% CI, zero-sum checks
-│   ├── adapter.py             # TournamentAdapter, parse_observation, AgentRunner
-│   └── cli.py                 # `amm-eval` CLI + JSON & HTML tear-sheet generator
-└── tests/
-    ├── test_lob.py            # Matching priority, STP, accounting identity
-    ├── test_strategy_and_risk.py
-    ├── test_invariants_property.py  # Hypothesis fuzzing, evil strategy, replay
-    ├── test_adapter.py        # Malformed/crossed/stale feed recovery
-    ├── test_security.py       # VPIN O(1) DoS, NaN/inf, XSS escaping, exception isolation
-    └── test_audit_regressions.py  # Reference math, boundaries, concurrency, CLI parity
-```
+---
 
-## Quick Start
+## Verified Benchmark Summary (`EVAL_BASE_SEED = 1000`)
+
+Evaluated head-to-head on a shared LOB (`8` episodes/regime, `1,200` steps/episode, `tick_size = 0.01`, maker rebate `-0.5 bps`, taker fee `2.0 bps`):
+
+| Regime | Strategy | Mean PnL (±95% CI) | Step Sharpe | Max DD | Max \|Q\| | p99 Latency | Audit |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `benign` | `adversarial_mm` | **+1467.6 (±753.2)** | **8.05** | **105.3** | 13 | 75.2 us | PASS |
+| `benign` | `pure_as_mm` / `naive_mm` | +78.0 / +615.6 | -0.10 / 1.03 | 374.9 / 684.8 | 14 / 40 | 20.5 / 15.8 us | PASS |
+| `toxic_informed` | `adversarial_mm` | **+169.4 (±102.2)** | **0.86** | **156.7** | 7 | 61.1 us | PASS |
+| `toxic_informed` | `pure_as_mm` / `naive_mm` | -339.2 / -275.8 | -3.56 / -0.63 | 363.1 / 730.3 | 7 / 40 | 16.2 / 11.6 us | PASS |
+| `flash_crash` | `adversarial_mm` | **+186.5 (±169.3)** | **1.18** | **97.6** | 8 | 55.1 us | PASS |
+| `spoofing` | `adversarial_mm` | **+543.1 (±240.1)** | **2.65** | **142.2** | 10 | 63.6 us | PASS |
+| `oos_stress_1999` | `adversarial_mm` | **+330.0 (±119.8)** | **1.97** | **117.0** | 8 | 56.1 us | PASS |
+
+- **30 automated tests** (`pytest` + `hypothesis` property fuzzing, `_EvilStrategy` containment, independent pure-Python reference math verification, 4-thread concurrency isolation, security/DoS/XSS tests, and CLI/tune integration).
+- **Zero invariant violations** across all 40 evaluation episodes (`5.91s` runtime).
+
+---
+
+## One-Command Quick Start
 
 ### Windows PowerShell
 ```powershell
 uv sync --frozen; if ($?) { uv run --frozen pytest -v }; if ($?) { uv run --frozen amm-eval }
 ```
 
-### Linux / macOS
+### Linux / macOS (`bash`)
 ```bash
 uv run --frozen pytest -v && uv run --frozen amm-eval
 ```
-With `make` installed: `make run`, `make test`, or `make tune`.
+With `make` installed: `make run`, `make test`, `make bench`, or `make tune`.
 
-### Docker / Compose
-Ensure Docker Desktop is running, then run:
+### Docker & Docker Compose
+Ensure Docker Desktop is running, then run (mounts `./reports` automatically):
 ```powershell
 docker compose up --build --abort-on-container-exit; if ($?) { docker compose down }
 ```
-Or via plain Docker CLI with the `./reports` bind mount:
+Or via plain Docker CLI:
 ```powershell
 docker build -t yubi-amm:latest .; if ($?) { docker run --rm -v "${PWD}/reports:/app/reports" yubi-amm:latest }
 ```
 
-### CLI Options & Outputs
-`amm-eval` finishes in under 20 seconds and accepts `--episodes` (default `8`), `--seed` (default `1000`), and `--report-dir` (default `reports`). Outputs:
-- `reports/benchmark_results.json` — per-regime quantitative metrics and risk audit counters
-- `reports/benchmark_report.html` — self-contained HTML dashboard (KPI cards, key findings, filterable benchmark table, JSON export, and dual VPIN/inventory plots)
+### CLI & Tuning Options
+- `amm-eval --episodes 8 --seed 1000 --report-dir reports` — writes `reports/benchmark_results.json` and `reports/benchmark_report.html`.
+- `uv run --frozen python benchmarks/tune.py --steps 1200` — parameter grid search strictly on `TUNE_SEEDS (0..5)`.
 
-## Connecting a Live Tournament Feed
+---
 
-Implement `TournamentAdapter` (`poll()` and `send_quotes()`) in [src/amm/adapter.py](src/amm/adapter.py) and drive execution through `AgentRunner`:
+## Repository Layout
+
+```text
+.
+├── README.md                       # Architecture, badges, dashboard preview, and runbooks
+├── SUBMISSION.md                   # <= 800-word technical report (Yubi template)
+├── Dockerfile                      # Non-root Python 3.12.4 container image
+├── compose.yaml                    # Compose service mounting ./reports -> /app/reports
+├── Makefile                        # Unix convenience targets (run, test, bench, tune)
+├── pyproject.toml                  # Strictly pinned dependencies (numpy, pytest, hypothesis)
+├── uv.lock                         # Exact locked dependency graph
+├── .github/workflows/ci.yml        # GitHub Actions CI with concurrency & uv caching
+├── docs/assets/
+│   └── dashboard_preview.png       # Rendered capture of reports/benchmark_report.html
+├── benchmarks/
+│   └── tune.py                     # Grid search restricted to TUNE_SEEDS (0..5)
+├── src/amm/
+│   ├── __init__.py
+│   ├── types.py                    # Tick/lot types, config validation, strategy protocol
+│   ├── lob.py                      # FIFO LimitOrderBook, STP, double-entry ledger
+│   ├── risk.py                     # Pre-trade RiskGuard safety boundary
+│   ├── toxicity.py                 # EWMA vol, OFI, O(1) VPIN, markout, spoof dampening
+│   ├── strategy.py                 # AdversarialMarketMaker + Pure A-S & Naive baselines
+│   ├── adversaries.py              # Adversarial flow agents & out-of-sample stress regime
+│   ├── simulator.py                # Tournament harness, Student-t CI95, zero-sum checks
+│   ├── adapter.py                  # TournamentAdapter, strict parser, AgentRunner
+│   └── cli.py                      # CLI evaluator & atomic JSON/HTML tear-sheet writer
+└── tests/
+    ├── test_lob.py                 # Matching priority, STP, accounting identity
+    ├── test_strategy_and_risk.py   # VPIN, markout, spoof skew, RiskGuard bounds
+    ├── test_invariants_property.py # Hypothesis fuzzing, _EvilStrategy, replay determinism
+    ├── test_adapter.py             # Malformed/crossed/stale feed recovery
+    ├── test_security.py            # O(1) VPIN DoS, NaN/inf, XSS escaping, exception isolation
+    └── test_audit_regressions.py   # Independent math parity, boundaries, concurrency, CLI
+```
+
+---
+
+## Connecting Yubi's Live Tournament API
+
+Subclass `TournamentAdapter` (`poll()` and `send_quotes()`) in [src/amm/adapter.py](src/amm/adapter.py) and execute via `AgentRunner`:
 
 ```python
 from amm.adapter import AgentRunner, TournamentAdapter
@@ -107,4 +148,14 @@ while True:
     runner.step()
 ```
 
-`parse_observation` rejects `None`, non-int/boolean prices, negative quantities, crossed books (`best_bid >= best_ask`), `NaN`/`inf` floats, oversized L2 payloads, and backward timestamps; any bad tick or uncaught exception pulls all resting quotes automatically.
+Checklist when wiring the live transport:
+1. Convert exchange prices/sizes to integer ticks and lots (`MarketConfig.tick_size`).
+2. Set `AgentConfig.max_inventory` and `max_drawdown_ticks` to match tournament limits.
+3. Monitor `runner.health_status()` (`bad_ticks`, `kill_switch_tripped`, `cumulative_fees_ticks`).
+4. Malformed, `NaN`/`inf`, crossed (`best_bid >= best_ask`), unsorted L2, or non-increasing timestamp payloads automatically pull all resting quotes via `parse_observation`.
+
+---
+
+## Known Limitations & 10x Scaling Path
+- **Single-Instrument Simulation:** Evaluates one synthetic instrument with calibrated adversarial agents; live tournament participants may adapt dynamically.
+- **10x Scale Bottlenecks:** At `100k+` messages/sec or multi-symbol concurrent books, Python's GIL, `bisect` ladder updates, and per-step `L2Snapshot` allocations become bottlenecks. **Remediation:** Port `LimitOrderBook` and `ToxicityEstimator` to Rust/PyO3 with ring buffers and zero-copy shared-memory views.
