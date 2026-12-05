@@ -1,14 +1,22 @@
+<div align="center">
+
 # Adversarial Market-Making Agent
 
-![Problem](https://img.shields.io/badge/Yubi_Challenge-Problem_3-3157A4?style=flat-square)
-![Python](https://img.shields.io/badge/Python-3.12.4-3776AB?style=flat-square&logo=python&logoColor=white)
-![uv](https://img.shields.io/badge/Dependencies-uv_locked-DE5FE9?style=flat-square)
-![Tests](https://img.shields.io/badge/Tests-30_Passing-15803D?style=flat-square)
-![Invariants](https://img.shields.io/badge/Invariants-0_Violations-15803D?style=flat-square)
-![Docker](https://img.shields.io/badge/Docker-Non--Root_Compose-2496ED?style=flat-square&logo=docker&logoColor=white)
-![CI](https://img.shields.io/badge/CI-GitHub_Actions-2088FF?style=flat-square&logo=github-actions&logoColor=white)
+**Yubi Engineering Campus Challenge — Problem 3**
 
-A deterministic, low-latency **Adversarial Market-Making Agent** and price-time priority **Limit Order Book (LOB)** simulator built for the **Yubi Engineering Campus Challenge (Problem 3)**. Designed to capture spread from uninformed flow while defending against informed snipers, cascade sweepers, and quote-stuffing spoofers under strict pre-trade safety invariants.
+<p>
+  <img src="https://img.shields.io/badge/Yubi_Challenge-Problem_3-3157A4?style=flat-square" alt="Yubi Challenge Problem 3" />
+  <img src="https://img.shields.io/badge/Python-3.12.4-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.12.4" />
+  <img src="https://img.shields.io/badge/Dependencies-uv_locked-DE5FE9?style=flat-square" alt="uv locked" />
+  <img src="https://img.shields.io/badge/Tests-30_Passing-15803D?style=flat-square" alt="30 Tests Passing" />
+  <img src="https://img.shields.io/badge/Invariants-0_Violations-15803D?style=flat-square" alt="0 Invariant Violations" />
+  <img src="https://img.shields.io/badge/Docker-Non--Root_Compose-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker Ready" />
+  <img src="https://img.shields.io/badge/CI-GitHub_Actions-2088FF?style=flat-square&logo=github-actions&logoColor=white" alt="GitHub Actions CI" />
+</p>
+
+A deterministic, low-latency **Adversarial Market-Making Agent** and price-time priority **Limit Order Book (LOB)** simulator designed to capture spread from uninformed flow while defending against informed snipers, cascade sweepers, and quote-stuffing spoofers under strict pre-trade safety invariants.
+
+</div>
 
 ---
 
