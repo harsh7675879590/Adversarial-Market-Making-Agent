@@ -1,6 +1,6 @@
 **Submission Header:** Problem 3 – Adversarial Market-Making Agent  
-**Candidate Name:** [Full Name]  
-**Institution & Roll Identifier:** [College Name | Roll Number]  
+**Candidate Name:** Harshit Gupta  
+**Institution & Roll Identifier:** VIT Bhopal University | 23BAI10803
 **GitHub Repository Link:** https://github.com/harsh7675879590/Adversarial-Market-Making-Agent  
 **Target Commit Hash:** [Exact 7-to-40 character SHA]  
 
@@ -18,7 +18,7 @@ Execution runs end-to-end in one command:
 **Trade-off:** Closed-form stochastic control with microstructure signals generalizes zero-shot to unseen regimes, runs in sub-millisecond Python, and remains transparent to audit in live defense compared to black-box RL.
 
 ## 3. User Interface Design
-`amm-eval` prints a formatted console table (`mean ± 95% CI`) and writes a self-contained tear-sheet (`reports/benchmark_report.html`) featuring a summary bar, regime filter tabs, tabular metrics, and a two-panel VPIN/inventory inspection plot.
+`amm-eval` prints a formatted console table (`mean ± 95% CI`) and writes a minimal fintech dashboard (`reports/benchmark_report.html`) with KPI cards, computed key findings, regime filters, JSON export, and dual VPIN/inventory plots.
 
 ## 4. System Architecture & Technical Approach
 Prices and quantities use integer ticks (`0.01`) and lots to eliminate float drift. The LOB uses `OrderedDict` price levels ($O(1)$ FIFO matching and cancellation), `bisect`-sorted price ladders, and an $O(\text{own})$ per-agent order index.
