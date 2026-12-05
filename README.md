@@ -39,15 +39,20 @@ A deterministic, low-latency market-making agent combining Avellaneda–Stoikov 
 
 ## One-Command Execution
 
-### Local (`uv`, executes in ~20 seconds)
+### Windows PowerShell (executes in ~10 seconds)
+```powershell
+uv sync --frozen; if ($?) { uv run --frozen pytest -v }; if ($?) { uv run --frozen amm-eval }
+```
+
+### Linux / macOS / CI (`bash`)
 ```bash
 uv run --frozen pytest -v && uv run --frozen amm-eval
 ```
-Or via `Makefile`: `make run` (full test suite + benchmark), `make tune` (parameter grid search on `TUNE_SEEDS` only).
+Or via `Makefile` (when `make` is installed): `make run`, `make test`, `make tune` (parameter grid search on `TUNE_SEEDS` only).
 
-### Docker
-```bash
-docker build -t yubi-amm:latest . && docker run --rm yubi-amm:latest
+### Docker (start Docker Desktop first)
+```powershell
+docker build -t yubi-amm:latest .; if ($?) { docker run --rm yubi-amm:latest }
 ```
 
 ### Connecting Yubi’s Live Tournament API

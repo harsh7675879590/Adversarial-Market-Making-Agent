@@ -1,21 +1,21 @@
 **Submission Header:** Problem 3 – Adversarial Market-Making Agent  
 **Candidate Name:** [Full Name]  
 **Institution & Roll Identifier:** [College Name | Roll Number]  
-**GitHub Repository Link:** [URL]  
+**GitHub Repository Link:** https://github.com/harsh7675879590/Adversarial-Market-Making-Agent  
 **Target Commit Hash:** [Exact 7-to-40 character SHA]  
 
 ## 1. Problem Definition
 Market makers earn the bid-ask spread from uninformed flow but lose to adverse selection when informed snipers, momentum sweepers, and spoofers pick off stale quotes ahead of price jumps. We must architect an automated market-making agent that maximizes risk-adjusted spread capture while resisting toxic flow, enforcing hard safety invariants, and generalizing to unseen regimes and live feeds.
 
 ## 2. Solution Approach with Use Case
-The workflow executes end-to-end in one command:
-1. Initialize a deterministic FIFO Limit Order Book (`LimitOrderBook`) with integer-tick accounting.
+End-to-end execution in one command:
+1. Initialize a deterministic FIFO `LimitOrderBook` with integer-tick accounting.
 2. Each step, the agent observes only L2 snapshots, trade tape, own fills, and cancel-to-trade ratios—never latent fair value.
-3. `ToxicityEstimator` computes EWMA volatility, Order-Flow Imbalance (OFI), Volume-Synchronized Probability of Informed Trading (VPIN), post-fill adverse markout, and spoof dampening.
-4. `AdversarialMarketMaker` skews its reservation price, widens spreads asymmetrically against directional toxic flow, and triggers a VPIN circuit breaker under extreme toxicity.
-5. `RiskGuard` sanitizes every quote; `TournamentAdapter` + `AgentRunner` isolate live API transport.
+3. `ToxicityEstimator` computes EWMA volatility, OFI, VPIN, post-fill adverse markout, and spoof dampening.
+4. `AdversarialMarketMaker` skews reservation prices, widens spreads asymmetrically against directional toxic flow, and triggers a VPIN circuit breaker.
+5. `RiskGuard` sanitizes quotes; `TournamentAdapter` + `AgentRunner` isolate live transport.
 
-**Rationale:** Closed-form stochastic control plus microstructure telemetry generalizes zero-shot to unseen regimes, delivers deterministic sub-millisecond latency, and stays mathematically auditable during live defense.
+**Rationale:** Closed-form stochastic control plus microstructure telemetry generalizes zero-shot to unseen regimes, delivers deterministic sub-millisecond latency, and stays mathematically auditable.
 
 ## 3. User Interface Design
 `amm-eval` prints a formatted console tournament table (`mean ± 95% CI`) and outputs a self-contained HTML dashboard (`reports/benchmark_report.html`) with invariant PASS/FAIL badges and an HTML5 Canvas chart of VPIN spikes and inventory trajectories.
