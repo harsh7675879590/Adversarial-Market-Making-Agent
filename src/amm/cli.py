@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict
+from datetime import datetime, timezone
 import html
 import json
 from pathlib import Path
@@ -20,6 +21,9 @@ def _render_html_report(
     results: dict[str, list[AgentMetrics]],
     trace_rows: list[dict[str, float]],
     out_path: Path,
+    *,
+    seed: int = EVAL_BASE_SEED,
+    episodes: int = 8,
 ) -> None:
     """Write a self-contained HTML dashboard with PnL/VPIN/Inventory visualizations."""
     rows_html = []
@@ -44,6 +48,7 @@ def _render_html_report(
                 f"</tr>"
             )
 
+    generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     # Escape '</' so embedded JSON cannot break out of <script> context.
     trace_json = json.dumps(trace_rows).replace("</", "<\\/")
     html_doc = f"""<!DOCTYPE html>
@@ -54,6 +59,7 @@ def _render_html_report(
   <style>
     body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background:#0f172a; color:#e2e8f0; margin:24px; }}
     h1, h2 {{ color:#f8fafc; }}
+    .meta {{ color:#94a3b8; font-size:13px; margin-top:-8px; margin-bottom:18px; }}
     .card {{ background:#1e293b; border:1px solid #334155; border-radius:10px; padding:16px; margin-bottom:20px; }}
     table {{ width:100%; border-collapse:collapse; font-size:14px; }}
     th, td {{ padding:8px 10px; border-bottom:1px solid #334155; text-align:right; }}
@@ -67,6 +73,7 @@ def _render_html_report(
 </head>
 <body>
   <h1>Adversarial Market-Making Agent — Evaluation Dashboard</h1>
+  <p class="meta">Generated: {html.escape(generated_at)} &middot; Base Seed: {seed} &middot; Episodes/Regime: {episodes}</p>
   <div class="card">
     <h2>Head-to-Head Tournament &amp; Stress Regime Benchmarks</h2>
     <table>
@@ -233,7 +240,13 @@ def main(argv: list[str] | None = None) -> int:
     json_path.write_text(json.dumps(json_payload, indent=2), encoding="utf-8")
 
     html_path = args.report_dir / "benchmark_report.html"
-    _render_html_report(results, _sample_trace(seed=args.seed + 777), html_path)
+    _render_html_report(
+        results,
+        _sample_trace(seed=args.seed + 777),
+        html_path,
+        seed=args.seed,
+        episodes=args.episodes,
+    )
 
     print(f"\nCompleted in {elapsed:.2f}s | Total invariant violations: {total_violations}")
     print(f"Artifacts written: {json_path}, {html_path}")
