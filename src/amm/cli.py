@@ -1142,12 +1142,37 @@ def _sample_trace(seed: int = 777) -> list[dict[str, float]]:
     return rows
 
 
+def _run_health_check(report_dir: Path) -> int:
+    """Verify core configs, LOB, RiskGuard, and report directory writability."""
+    from amm.risk import RiskGuard
+    from amm.types import QuoteIntent
+
+    mcfg = MarketConfig()
+    acfg = AgentConfig()
+    lob = LimitOrderBook(mcfg)
+    guard = RiskGuard(acfg)
+    lob.submit_order("hc_mm", Side.BID, 2, 999, timestamp=1)
+    lob.submit_order("hc_tk", Side.ASK, 2, 999, timestamp=2)
+    safe = guard.sanitize(QuoteIntent(bid_ticks=998, bid_qty=2, ask_ticks=1002, ask_qty=2), 0, 1000.0, 0.0)
+    if safe.bid_ticks is None or safe.ask_ticks is None or lob.get_ledger("hc_mm").inventory != 2:
+        return 1
+    report_dir.mkdir(parents=True, exist_ok=True)
+    if not os.access(report_dir, os.W_OK):
+        return 1
+    print(f"OK: health_check passed (tick={mcfg.tick_size}, Q_max={acfg.max_inventory}, report_dir={report_dir})")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Adversarial Market-Making Agent Evaluator")
     parser.add_argument("--episodes", type=int, default=8, help="Episodes per market regime")
     parser.add_argument("--seed", type=int, default=EVAL_BASE_SEED, help="Deterministic eval base seed (disjoint from TUNE_SEEDS)")
     parser.add_argument("--report-dir", type=Path, default=Path("reports"), help="Directory for JSON/HTML artifacts")
+    parser.add_argument("--health-check", action="store_true", help="Run fast operational readiness probe and exit")
     args = parser.parse_args(argv)
+
+    if args.health_check:
+        return _run_health_check(args.report_dir)
 
     if args.episodes < 1:
         parser.error("--episodes must be >= 1")

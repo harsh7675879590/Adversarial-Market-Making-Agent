@@ -249,3 +249,52 @@ def test_cli_end_to_end_and_tune_script_and_frontend_parity(tmp_path: Path) -> N
     tune_proc = subprocess.run([sys.executable, "benchmarks/tune.py", "--steps", "150"], capture_output=True, text=True, check=False)
     assert tune_proc.returncode == 0
     assert "Top configurations on TUNE_SEEDS" in tune_proc.stdout
+
+
+def test_step_pnls_telescopes_to_exact_final_pnl_and_lru_fill_dedup(tmp_path: Path) -> None:
+    """Verify sum(step_pnls) == final_pnl, bounded FIFO fill dedup, graceful shutdown, and health check."""
+    from amm.adversaries import PRESET_REGIMES
+    from amm.cli import main as cli_main
+    from amm.simulator import run_tournament_episode
+
+    # 1) Step PnL telescoping identity across full episode including final step
+    res = run_tournament_episode([AdversarialMarketMaker()], regime=PRESET_REGIMES["toxic_informed"], seed=1700)
+    rec = res["adversarial_mm"]
+    assert rec["step_count"] == PRESET_REGIMES["toxic_informed"].steps
+    assert abs(rec["step_pnls_sum"] - rec["pnl_ticks"]) < 1e-6
+
+    # 2) Bounded FIFO fill dedup retains recent fills across cap boundary + graceful shutdown
+    class BoundedDedupAdapter(TournamentAdapter):
+        def __init__(self) -> None:
+            self.step_i = 0
+            self.sent: list[QuoteIntent] = []
+
+        def poll(self):
+            self.step_i += 1
+            f1 = {"ts": 2, "order_id": 101, "side": "BID", "price_ticks": 1000, "qty": 1, "is_maker": False, "fee_ticks": 10.0}
+            f2 = {"ts": 3, "order_id": 102, "side": "BID", "price_ticks": 1000, "qty": 1, "is_maker": False, "fee_ticks": 15.0}
+            f3 = {"ts": 4, "order_id": 103, "side": "BID", "price_ticks": 1000, "qty": 1, "is_maker": False, "fee_ticks": 20.0}
+            if self.step_i == 1:
+                return {"ts": 1, "best_bid": 999, "best_ask": 1001, "bid_size": 5, "ask_size": 5, "inventory": 0, "cash": 0.0}
+            if self.step_i == 2:
+                return {"ts": 2, "best_bid": 999, "best_ask": 1001, "bid_size": 5, "ask_size": 5, "inventory": 1, "cash": -1000.0, "my_fills": [f1]}
+            if self.step_i == 3:
+                return {"ts": 3, "best_bid": 999, "best_ask": 1001, "bid_size": 5, "ask_size": 5, "inventory": 2, "cash": -2000.0, "my_fills": [f2]}
+            return {"ts": 4, "best_bid": 999, "best_ask": 1001, "bid_size": 5, "ask_size": 5, "inventory": 3, "cash": -3000.0, "my_fills": [f3, f2]}  # f2 replayed
+
+        def send_quotes(self, quotes: QuoteIntent) -> None:
+            self.sent.append(quotes)
+
+    adapter = BoundedDedupAdapter()
+    runner = AgentRunner(adapter, AdversarialMarketMaker())
+    runner._max_seen_fills = 2  # evicts f1 when f3 arrives, keeps f2 in LRU cache!
+    for _ in range(4):
+        runner.step()
+    assert runner.health_status()["cumulative_fees_ticks"] == 45.0  # f2 not double-counted
+    assert runner.health_status()["seen_fills_cached"] == 2
+
+    shut = runner.shutdown()
+    assert shut.reason == "graceful_shutdown" and shut.bid_ticks is None and shut.ask_ticks is None
+
+    # 3) CLI operational health-check probe
+    assert cli_main(["--health-check", "--report-dir", str(tmp_path)]) == 0

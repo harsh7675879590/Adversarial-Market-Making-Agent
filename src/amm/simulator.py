@@ -254,6 +254,8 @@ def run_tournament_episode(
     for aid, st in states.items():
         ledger = lob.get_ledger(aid)
         final_pnl = ledger.equity_ticks(final_mark)
+        # Record final step's post-adversary execution + mark return so sum(step_pnls) == final_pnl.
+        st.step_pnls.append(final_pnl - st.prev_equity)
         step_arr = np.asarray(st.step_pnls, dtype=np.float64)
         step_std = float(np.std(step_arr, ddof=1)) if len(step_arr) > 1 else 0.0
         step_sharpe = (
@@ -263,6 +265,8 @@ def run_tournament_episode(
         )
         results[aid] = {
             "pnl_ticks": final_pnl,
+            "step_pnls_sum": float(np.sum(step_arr)),
+            "step_count": len(st.step_pnls),
             "step_sharpe": step_sharpe,
             "max_drawdown_ticks": st.max_drawdown,
             "max_abs_inventory": st.max_abs_inv,

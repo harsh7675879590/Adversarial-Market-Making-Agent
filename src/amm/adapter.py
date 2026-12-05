@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 from dataclasses import dataclass
 import logging
 import math
@@ -251,7 +252,8 @@ class AgentRunner:
         self._last_mid: float | None = None
         self._peak_equity: float = 0.0
         self._cumulative_fees_ticks: float = 0.0
-        self._seen_fill_keys: set[tuple[int, int, int]] = set()
+        self._seen_fill_keys: OrderedDict[tuple[int, int, int], None] = OrderedDict()
+        self._max_seen_fills: int = 20_000
 
     def health_status(self) -> dict[str, Any]:
         """Return runtime diagnostics for operational health checks."""
@@ -261,7 +263,13 @@ class AgentRunner:
             "kill_switch_tripped": self.guard.kill_switch_tripped,
             "last_ts": self._last_ts,
             "cumulative_fees_ticks": self._cumulative_fees_ticks,
+            "seen_fills_cached": len(self._seen_fill_keys),
         }
+
+    def shutdown(self) -> QuoteIntent:
+        """Gracefully cancel all resting quotes before worker exit."""
+        logger.info("AgentRunner shutting down; pulling all resting quotes (agent_id=%s)", self.config.agent_id)
+        return self._pull_all("graceful_shutdown")
 
     def _pull_all(self, reason: str) -> QuoteIntent:
         pull = QuoteIntent(
@@ -303,11 +311,11 @@ class AgentRunner:
         for f in parsed.recent_fills:
             key = (f.timestamp, f.order_id, f.qty)
             if key not in self._seen_fill_keys:
-                self._seen_fill_keys.add(key)
+                self._seen_fill_keys[key] = None
+                if len(self._seen_fill_keys) > self._max_seen_fills:
+                    self._seen_fill_keys.popitem(last=False)
                 self._cumulative_fees_ticks += f.fee_ticks
                 deduped_fills.append(f)
-        if len(self._seen_fill_keys) > 20_000:
-            self._seen_fill_keys.clear()
 
         equity = parsed.cash_ticks + parsed.inventory * ref_mid - self._cumulative_fees_ticks
         self._peak_equity = max(self._peak_equity, equity)
