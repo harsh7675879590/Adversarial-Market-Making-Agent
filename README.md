@@ -62,7 +62,8 @@ An automated market-making agent and deterministic price-time priority Limit Ord
     ├── test_strategy_and_risk.py
     ├── test_invariants_property.py  # Hypothesis fuzzing, evil strategy, replay
     ├── test_adapter.py        # Malformed/crossed/stale feed recovery
-    └── test_security.py       # VPIN O(1) DoS, NaN/inf, XSS escaping, exception isolation
+    ├── test_security.py       # VPIN O(1) DoS, NaN/inf, XSS escaping, exception isolation
+    └── test_audit_regressions.py  # Reference math, boundaries, concurrency, CLI parity
 ```
 
 ## Quick Start

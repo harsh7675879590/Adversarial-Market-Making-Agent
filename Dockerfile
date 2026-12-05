@@ -13,6 +13,7 @@ COPY --from=ghcr.io/astral-sh/uv:0.11.14 /uv /usr/local/bin/uv
 COPY pyproject.toml uv.lock README.md ./
 COPY src ./src
 COPY tests ./tests
+COPY benchmarks ./benchmarks
 
 RUN uv sync --frozen --no-cache --no-editable \
     && mkdir -p /app/reports \
