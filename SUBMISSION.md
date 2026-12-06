@@ -2,7 +2,7 @@
 - **Candidate Name:** Harshit Gupta
 - **Institution & Roll Identifier:** VIT Bhopal University | 23BAI10803
 - **GitHub Repository Link:** https://github.com/harsh7675879590/Adversarial-Market-Making-Agent
-- **Target Commit Hash:** [Exact 7-to-40 character SHA]
+- **Target Commit Hash:** 9bc75704775dfa7ed80b9c7f92ad8b58d88b5203
 
 ## 1. Problem Definition
 A market maker earns the spread from uninformed order flow but loses to adverse selection when informed snipers, momentum sweepers, and spoofers pick off stale quotes ahead of price moves. The goal is an automated quoting engine that maintains risk-adjusted profitability under toxic flow, enforces hard safety invariants, and generalizes to unseen market regimes.
