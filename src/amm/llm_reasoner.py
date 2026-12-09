@@ -242,7 +242,8 @@ class LLMRoleReasoner:
                 self.failed_calls += 1
                 self.total_latency_ms += elapsed_ms
             logger.warning("LLM inference failed for role=%s provider=%s (%s)", role_label, self.config.provider, type(exc).__name__)
-            raise RuntimeError(f"LLM inference failed for role={role_label}") from exc
+            # Suppress urllib HTTPError chaining so query-string API keys in exc.url are never exposed in tracebacks.
+            raise RuntimeError(f"LLM inference failed for role={role_label} ({type(exc).__name__})") from None
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         with self._lock:

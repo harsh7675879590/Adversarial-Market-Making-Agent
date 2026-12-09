@@ -26,13 +26,17 @@ def _atomic_write_text(path: Path, content: str) -> None:
     """Write file atomically via same-directory temp file + os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    fh_opened = False
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh_opened = True
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_name, path)
     except Exception:
+        if not fh_opened:
+            os.close(fd)
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
         raise

@@ -22,6 +22,7 @@ import time
 from typing import Any, Callable, Protocol
 
 from amm.adversaries import PRESET_REGIMES, RegimeConfig, make_out_of_sample_regime
+from amm.risk import RiskGuard
 from amm.simulator import run_regime_switching_episode, run_tournament_episode
 from amm.strategy import AdversarialMarketMaker
 from amm.toxicity import ToxicityEstimator, ToxicitySignals
@@ -219,9 +220,9 @@ class MarketAnalystAgent:
     def __init__(self, reasoner: RoleReasoner | None = None) -> None:
         self._reasoner = reasoner
 
-    def analyze(self, telemetry: WindowTelemetry) -> RegimeAssessment:
+    def analyze(self, telemetry: WindowTelemetry, context: dict[str, Any] | None = None) -> RegimeAssessment:
         if self._reasoner is not None:
-            raw = self._reasoner.infer("market_analyst", telemetry, {})
+            raw = self._reasoner.infer("market_analyst", telemetry, context or {})
             if isinstance(raw, dict):
                 regime = raw.get("regime")
                 conf = _finite_float(raw.get("confidence"))
@@ -560,7 +561,7 @@ class HybridAgenticMarketMaker:
             if async_supervision and not replay_tape
             else None
         )
-        self._pending_future: Future[tuple[WindowTelemetry, ActivePolicy, PolicyTapeEntry, PerformanceEvaluation]] | None = None
+        self._pending_future: Future[tuple[WindowTelemetry, ActivePolicy, PolicyTapeEntry, PerformanceEvaluation, float]] | None = None
         self.reset()
 
     @property
@@ -573,6 +574,7 @@ class HybridAgenticMarketMaker:
                 self._pending_future.cancel()
                 self._pending_future = None
             self.toxicity = ToxicityEstimator(self.base_config)
+            self._local_guard = RiskGuard(self.base_config)
             self._as_prev_mid: float | None = None
             self._as_sigma_sq: float = 1.0
 
@@ -696,13 +698,24 @@ class HybridAgenticMarketMaker:
                 policy = self._active_policy
 
         if policy.risk_halt_override:
-            return QuoteIntent(bid_ticks=None, bid_qty=0, ask_ticks=None, ask_qty=0, reason="supervisor_risk_halt")
+            return QuoteIntent(bid_ticks=None, bid_qty=0, ask_ticks=None, ask_qty=0, cancel_existing=True, reason="supervisor_risk_halt")
 
-        return self._compute_fast_quote(
+        raw_quote = self._compute_fast_quote(
             policy=policy,
             sig=sig,
             snapshot=snapshot,
             inventory=inventory,
+        )
+        if snapshot.mid_ticks is None:
+            return raw_quote
+        self._local_guard.config = policy.config
+        return self._local_guard.sanitize(
+            raw_quote,
+            inventory=inventory,
+            reference_mid_ticks=snapshot.mid_ticks,
+            drawdown_ticks=drawdown_ticks,
+            best_bid=snapshot.best_bid,
+            best_ask=snapshot.best_ask,
         )
 
     def _compute_fast_quote(
@@ -852,7 +865,7 @@ class HybridAgenticMarketMaker:
                     promo_dd = self._promotion_dd_baseline
                     since_sw = self._windows_since_switch
                 self._pending_future = self._executor.submit(
-                    self._run_supervisory_dag, telemetry, policy_snap, pnl_hist_snap, promo_dd, since_sw
+                    self._timed_supervisory_dag, telemetry, policy_snap, pnl_hist_snap, promo_dd, since_sw
                 )
             return
 
@@ -861,14 +874,27 @@ class HybridAgenticMarketMaker:
             pnl_hist_snap = list(self._window_pnls)
             promo_dd = self._promotion_dd_baseline
             since_sw = self._windows_since_switch
-        t0 = time.perf_counter()
-        _, new_policy, tape_entry, evaluation = self._run_supervisory_dag(
+        telemetry, new_policy, tape_entry, evaluation, elapsed_ms = self._timed_supervisory_dag(
             telemetry, policy_snap, pnl_hist_snap, promo_dd, since_sw
         )
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
         with self._lock:
             self._supervisory_latencies_ms.append(elapsed_ms)
         self._commit_supervisory_outcome(telemetry, new_policy, tape_entry, evaluation)
+
+    def _timed_supervisory_dag(
+        self,
+        telemetry: WindowTelemetry,
+        current_policy: ActivePolicy,
+        pnl_history: list[float],
+        promotion_dd_baseline: float | None,
+        windows_since_switch: int,
+    ) -> tuple[WindowTelemetry, ActivePolicy, PolicyTapeEntry, PerformanceEvaluation, float]:
+        t0 = time.perf_counter()
+        res = self._run_supervisory_dag(
+            telemetry, current_policy, pnl_history, promotion_dd_baseline, windows_since_switch
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return (*res, elapsed_ms)
 
     def _consume_async_future(self) -> None:
         fut = self._pending_future
@@ -876,7 +902,9 @@ class HybridAgenticMarketMaker:
         if fut is None:
             return
         try:
-            telemetry, new_policy, tape_entry, evaluation = fut.result()
+            telemetry, new_policy, tape_entry, evaluation, elapsed_ms = fut.result()
+            with self._lock:
+                self._supervisory_latencies_ms.append(elapsed_ms)
             self._commit_supervisory_outcome(telemetry, new_policy, tape_entry, evaluation)
         except Exception:
             logger.exception("Async supervisory cycle failed; keeping existing policy")
@@ -901,7 +929,9 @@ class HybridAgenticMarketMaker:
             if evaluation.rollback_triggered:
                 self.rollback_count += 1
                 self._promotion_dd_baseline = None
-            elif new_policy.policy_version != self._active_policy.policy_version and new_policy.config != self.base_config:
+            elif new_policy.policy_version != self._active_policy.policy_version and (
+                new_policy.strategy_name != "adversarial_mm" or new_policy.config != self.base_config
+            ):
                 self._promotion_dd_baseline = telemetry.drawdown_ticks
 
             if new_policy.strategy_name != prev_strat:
@@ -911,6 +941,7 @@ class HybridAgenticMarketMaker:
                 self._windows_since_switch += 1
 
             self._regime_counts[tape_entry.regime] = self._regime_counts.get(tape_entry.regime, 0) + 1
+            self._local_guard.config = new_policy.config
             self._active_policy = new_policy
             self._policy_tape.append(tape_entry)
 
@@ -962,7 +993,17 @@ class HybridAgenticMarketMaker:
 
         fallback_used = False
         try:
-            assessment = self.analyst.analyze(telemetry)
+            full_ctx = {
+                "current_strategy": current_policy.strategy_name,
+                "gamma_base": current_policy.config.gamma_base,
+                "toxicity_spread_coeff": current_policy.config.toxicity_spread_coeff,
+                "vpin_defensive_threshold": current_policy.config.vpin_defensive_threshold,
+                "vpin_halt_threshold": current_policy.config.vpin_halt_threshold,
+                "base_order_qty": current_policy.config.base_order_qty,
+                "q_max": self.base_config.max_inventory,
+                "max_drawdown_ticks": self.base_config.max_drawdown_ticks,
+            }
+            assessment = self.analyst.analyze(telemetry, context=full_ctx)
             selection = self.selector.select(telemetry, assessment, current_policy.strategy_name, windows_since_switch, self.envelope)
             proposal = self.param_agent.propose(telemetry, assessment, current_policy.config, self.base_config, self.envelope)
             verdict = self.risk_supervisor.review(telemetry, assessment, proposal, self.base_config, self.envelope)
@@ -1061,6 +1102,17 @@ class HybridAgenticMarketMaker:
             max_drawdown_ticks=entry.max_drawdown_ticks,
         )
         with self._lock:
+            prev_strat = self._active_policy.strategy_name
+            if entry.selected_strategy != prev_strat:
+                self.strategy_switches += 1
+            if entry.fallback_used:
+                self.fallback_count += 1
+            if not entry.risk_approved:
+                self.veto_count += 1
+            if entry.rollback_triggered:
+                self.rollback_count += 1
+            self._regime_counts[entry.regime] = self._regime_counts.get(entry.regime, 0) + 1
+            self._local_guard.config = cfg
             self._active_policy = ActivePolicy(
                 strategy_name=entry.selected_strategy,
                 config=cfg,

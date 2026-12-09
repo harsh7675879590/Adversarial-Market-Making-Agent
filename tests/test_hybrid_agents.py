@@ -70,6 +70,12 @@ def test_hybrid_regime_switching_deterministic_and_tape_replay() -> None:
     r_rep = run_regime_switching_episode([mm_replay, NaiveSymmetricMarketMaker()], schedule=schedule, seed=3100)
     assert r_rep["hybrid_agentic_mm"]["pnl_ticks"] == r1["hybrid_agentic_mm"]["pnl_ticks"]
     assert r_rep["hybrid_agentic_mm"]["volume"] == r1["hybrid_agentic_mm"]["volume"]
+    diag_rep = mm_replay.supervisory_diagnostics()
+    assert diag_rep["strategy_switches"] == diag1["strategy_switches"]
+    assert diag_rep["rollback_count"] == diag1["rollback_count"]
+    assert diag_rep["veto_count"] == diag1["veto_count"]
+    assert diag_rep["fallback_count"] == diag1["fallback_count"]
+    assert diag_rep["regime_counts"] == diag1["regime_counts"]
 
 
 def test_hybrid_llm_chaos_clamping_tighten_only_and_fallback() -> None:
@@ -348,7 +354,10 @@ def test_batched_llm_supervisor_makes_one_http_call_per_window() -> None:
         def do_POST(self) -> None:
             http_calls["count"] += 1
             length = int(self.headers.get("Content-Length", "0"))
-            _ = self.rfile.read(length)
+            raw_req = json.loads(self.rfile.read(length).decode("utf-8"))
+            ctx = json.loads(raw_req["contents"][0]["parts"][0]["text"])["context"]
+            assert ctx["q_max"] == 40 and ctx["max_drawdown_ticks"] == 350.0
+            assert "current_strategy" in ctx and "gamma_base" in ctx
             bundle = {
                 "market_analyst": {"regime": "toxic_informed", "confidence": 0.88, "toxicity_score": 0.72, "rationale": "batch"},
                 "strategy_selector": {"strategy_name": "adversarial_mm", "rationale": "batch"},
@@ -391,6 +400,64 @@ def test_batched_llm_supervisor_makes_one_http_call_per_window() -> None:
         diag = mm.supervisory_diagnostics()
         assert diag["policy_tape_len"] == 2 and diag["fallback_count"] == 0
         assert http_calls["count"] == 2  # 2 windows => 2 HTTP calls instead of 8!
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_stage2_tightened_risk_enforcement_and_no_secret_in_traceback() -> None:
+    """Verify tightened supervisory caps halt immediately on next tick and HTTPError suppresses ?key= cause."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+    import traceback
+    import pytest
+    from amm.llm_reasoner import LLMClientConfig, LLMRoleReasoner
+    from amm.types import L2Level, L2Snapshot
+
+    # 1) Tightened max_drawdown_cap=120.0 (even with force_halt=False) enforces immediate internal RiskGuard halt.
+    class TightenOnlyReasoner:
+        def infer(self, role: str, telemetry: WindowTelemetry, context: dict[str, Any]) -> dict[str, Any]:
+            if role == "market_analyst":
+                return {"regime": "flash_crash", "confidence": 0.9, "toxicity_score": 0.9}
+            if role == "strategy_selector":
+                return {"strategy_name": "defensive_wide_mm"}
+            if role == "adaptive_parameter":
+                return {"gamma_base": 0.09, "toxicity_spread_coeff": 18.0, "vpin_defensive_threshold": 0.5, "vpin_halt_threshold": 0.78, "base_order_qty": 3}
+            return {"approved": True, "force_halt": False, "max_inventory_cap": 15, "max_drawdown_cap": 120.0}
+
+    r = TightenOnlyReasoner()
+    mm = HybridAgenticMarketMaker(
+        review_interval=10,
+        analyst=MarketAnalystAgent(r),
+        selector=StrategySelectionAgent(r),
+        param_agent=AdaptiveParameterAgent(r),
+        risk_supervisor=RiskSupervisorAgent(r),
+    )
+    snap = L2Snapshot(1, (L2Level(999, 5, 1),), (L2Level(1001, 5, 1),), 1000, 0.01, 1.0)
+    for t in range(1, 11):
+        mm.on_step(snap, (), (), inventory=0, equity_ticks=0.0, drawdown_ticks=10.0, cancel_to_trade_ratio=1.0)
+    # Next step has drawdown=130.0 < base 350.0, but >= tightened 120.0 -> internal RiskGuard MUST halt!
+    halted = mm.on_step(snap, (), (), inventory=0, equity_ticks=-130.0, drawdown_ticks=130.0, cancel_to_trade_ratio=1.0)
+    assert halted.reason == "risk_kill_switch" and halted.bid_ticks is None and halted.ask_ticks is None
+
+    # 2) Failed Gemini HTTP request suppresses ?key= inside chained __cause__ / traceback.
+    class Fail500(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+        def do_POST(self) -> None:
+            self.send_response(500)
+            self.end_headers()
+
+    srv = HTTPServer(("127.0.0.1", 0), Fail500)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        secret = "AQ.dummy-secret-must-not-leak-in-trace"
+        lr = LLMRoleReasoner(LLMClientConfig(api_key=secret, base_url=f"http://127.0.0.1:{srv.server_address[1]}/models", provider="gemini"))
+        with pytest.raises(RuntimeError) as exc_info:
+            lr.infer("market_analyst", WindowTelemetry(1, 1, 10, 10, 0.2, 0.2, 1.0, 0.1, 0.0, 1.0, 2.0, 0, 0, 0.0, 0.0, 0, "adversarial_mm"), {})
+        assert exc_info.value.__cause__ is None
+        assert secret not in "".join(traceback.format_exception(exc_info.value))
     finally:
         srv.shutdown()
         srv.server_close()
