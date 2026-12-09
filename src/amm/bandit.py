@@ -63,6 +63,18 @@ class BanditConfig:
 
 def extract_context_features(telemetry: Any) -> np.ndarray:
     """Map observable WindowTelemetry to a bounded 8-D feature vector (no oracle state)."""
+    raw_fields = (
+        telemetry.mean_vpin,
+        telemetry.max_vpin,
+        telemetry.mean_sigma_ticks,
+        telemetry.mean_abs_ofi,
+        telemetry.mean_adverse_markout,
+        telemetry.max_abs_inventory,
+        telemetry.drawdown_ticks,
+    )
+    if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) for v in raw_fields):
+        raise ValueError("Non-finite telemetry context detected")
+
     vals = [
         1.0,
         max(0.0, min(1.0, float(telemetry.mean_vpin))),
@@ -73,10 +85,7 @@ def extract_context_features(telemetry: Any) -> np.ndarray:
         max(0.0, min(1.0, float(telemetry.max_abs_inventory) / 40.0)),
         max(0.0, min(1.0, float(telemetry.drawdown_ticks) / 350.0)),
     ]
-    vec = np.asarray(vals, dtype=np.float64)
-    if not np.all(np.isfinite(vec)):
-        raise ValueError("Non-finite telemetry context detected")
-    return vec
+    return np.asarray(vals, dtype=np.float64)
 
 
 def compute_risk_adjusted_reward(

@@ -130,10 +130,18 @@ def test_bandit_checkpoint_save_load_rollback_and_corrupt_rejection(tmp_path: Pa
 
 
 def test_bandit_freeze_learning_during_eval_and_train_workflow(tmp_path: Path) -> None:
-    from benchmarks.train_bandit import train_and_validate
+    import importlib.util
+    import sys
+
+    script_path = Path(__file__).resolve().parents[1] / "benchmarks" / "train_bandit.py"
+    spec = importlib.util.spec_from_file_location("train_bandit_mod", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["train_bandit_mod"] = mod
+    spec.loader.exec_module(mod)
 
     # Fast 1-epoch train+val run verifying saved checkpoint, metrics JSON, and zero violations.
-    report = train_and_validate(
+    report = mod.train_and_validate(
         epochs=1,
         steps_per_phase=80,
         review_interval=40,
