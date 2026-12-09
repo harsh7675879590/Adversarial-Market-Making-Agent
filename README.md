@@ -60,7 +60,7 @@ flowchart LR
 | `src/amm/llm_reasoner.py` | Optional OpenAI/Gemini REST adapter | Numeric-only prompts, single-call `BatchedLLMSupervisor`, key redaction, timeout fallback |
 | `src/amm/adapter.py` & `src/amm/cli.py` | Feed boundary & HTML/JSON dashboard | Strict feed/L1-L2/LRU dedup (`RLock`); atomic `os.replace` artifacts & observability UI |
 
-*Detailed Engineering Reports:* [BUG_AUDIT_REPORT.md](BUG_AUDIT_REPORT.md) · [AGENTIC_ARCHITECTURE.md](AGENTIC_ARCHITECTURE.md) · [TRAINING_REPORT.md](TRAINING_REPORT.md) · [EVALUATION_REPORT.md](EVALUATION_REPORT.md) · [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md)
+*Detailed Documentation:* [AGENTIC_ARCHITECTURE.md](AGENTIC_ARCHITECTURE.md) · [TRAINING_REPORT.md](TRAINING_REPORT.md) · [EVALUATION_REPORT.md](EVALUATION_REPORT.md) · [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md)
 
 ---
 
