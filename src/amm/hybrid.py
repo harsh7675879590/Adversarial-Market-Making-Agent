@@ -18,9 +18,10 @@ import json
 import logging
 import math
 import threading
+import time
 from typing import Any, Callable, Protocol
 
-from amm.adversaries import PRESET_REGIMES, RegimeConfig
+from amm.adversaries import PRESET_REGIMES, RegimeConfig, make_out_of_sample_regime
 from amm.simulator import run_regime_switching_episode, run_tournament_episode
 from amm.strategy import AdversarialMarketMaker
 from amm.toxicity import ToxicityEstimator, ToxicitySignals
@@ -224,14 +225,28 @@ class MarketAnalystAgent:
                     return RegimeAssessment(regime=regime, confidence=conf, toxicity_score=max(0.0, min(1.5, tox)), rationale=rationale)
             raise ValueError("Invalid MarketAnalystAgent payload from reasoner")
 
-        tox_score = min(1.5, 0.55 * telemetry.mean_vpin + 0.45 * min(1.0, telemetry.mean_adverse_markout / 2.5))
-        if telemetry.mean_sigma_ticks >= 2.1 or telemetry.drawdown_ticks >= 120.0 or telemetry.max_vpin >= 0.78:
-            return RegimeAssessment("flash_crash", 0.85, tox_score, "elevated volatility/VPIN stress")
-        if telemetry.mean_vpin >= 0.54 or telemetry.mean_adverse_markout >= 0.60:
+        # Calibrated strictly against empirical TUNE_SEEDS (0..5) WindowTelemetry stats:
+        #   benign:         vpin~0.240, maxV~0.319, sig~1.28, mk~1.95, ofi~0.209
+        #   toxic_informed: vpin~0.346, maxV~0.460, sig~1.93, mk~3.37, ofi~0.277
+        #   flash_crash:    vpin~0.539, maxV~0.680, sig~2.26, mk~4.11, ofi~0.363
+        #   spoofing:       vpin~0.285, maxV~0.392, sig~2.22, mk~2.84, ofi~0.187
+        tox_score = min(1.5, 0.55 * telemetry.mean_vpin + 0.45 * min(1.0, telemetry.mean_adverse_markout / 4.0))
+        if (
+            telemetry.mean_vpin >= 0.44
+            or telemetry.max_vpin >= 0.56
+            or (telemetry.mean_sigma_ticks >= 2.25 and telemetry.mean_abs_ofi >= 0.30)
+            or telemetry.drawdown_ticks >= 180.0
+        ):
+            return RegimeAssessment("flash_crash", 0.85, tox_score, "elevated VPIN/OFI/volatility stress")
+        if (
+            telemetry.mean_vpin >= 0.31
+            or (telemetry.max_vpin >= 0.43 and telemetry.mean_abs_ofi >= 0.24)
+            or (telemetry.mean_adverse_markout >= 3.2 and telemetry.mean_abs_ofi >= 0.24)
+        ):
             return RegimeAssessment("toxic_informed", 0.80, tox_score, "informed order-flow toxicity")
-        if telemetry.mean_c2t >= 6.0 and telemetry.mean_abs_ofi >= 0.25:
-            return RegimeAssessment("spoofing", 0.75, tox_score, "elevated cancel-to-trade ratio with OFI skew")
-        return RegimeAssessment("benign", 0.78, tox_score, "balanced spread-capture flow")
+        if telemetry.mean_sigma_ticks >= 1.85 and telemetry.mean_abs_ofi < 0.24:
+            return RegimeAssessment("spoofing", 0.75, tox_score, "high touch volatility with balanced OFI")
+        return RegimeAssessment("benign", 0.82, tox_score, "calm spread-capture flow")
 
 
 class StrategySelectionAgent:
@@ -270,8 +285,12 @@ class StrategySelectionAgent:
         elif assessment.regime in ("toxic_informed", "spoofing"):
             target = "adversarial_mm"
         else:
-            # Calm benign flow: pure A-S or adversarial_mm both stay tight; keep adversarial_mm unless ultra-calm.
-            target = "pure_as_mm" if (telemetry.mean_vpin < 0.30 and telemetry.mean_sigma_ticks < 1.0) else "adversarial_mm"
+            # Keep toxicity-aware quoting unless flow is distinctly ultra-calm with high confidence.
+            target = (
+                "pure_as_mm"
+                if (telemetry.mean_vpin < 0.20 and telemetry.mean_sigma_ticks < 1.1 and assessment.confidence >= 0.80)
+                else "adversarial_mm"
+            )
 
         if target != current_strategy and (
             windows_since_switch < envelope.strategy_cooldown_windows
@@ -320,23 +339,23 @@ class AdaptiveParameterAgent:
             rationale = str(raw.get("rationale", "external_adaptive"))[:200]
         else:
             if assessment.regime == "flash_crash":
-                g, tc, vd, vh, qty = 0.095, 18.0, 0.50, 0.78, max(2, base_config.base_order_qty - 1)
+                g, tc, vd, vh, qty = 0.105, 20.0, 0.50, 0.78, max(2, base_config.base_order_qty - 1)
                 rationale = "widen spreads and increase inventory urgency under flash stress"
             elif assessment.regime == "toxic_informed":
-                g, tc, vd, vh, qty = 0.075, 16.5, 0.54, 0.80, max(2, base_config.base_order_qty - 1)
+                g, tc, vd, vh, qty = 0.080, 17.5, 0.54, 0.80, max(2, base_config.base_order_qty - 1)
                 rationale = "tighten VPIN sensitivity under informed pressure"
             elif assessment.regime == "spoofing":
-                g, tc, vd, vh, qty = 0.065, 15.0, 0.58, 0.82, base_config.base_order_qty
+                g, tc, vd, vh, qty = 0.068, 15.0, 0.58, 0.82, base_config.base_order_qty
                 rationale = "defend against fleeting liquidity traps"
             else:
                 g, tc, vd, vh, qty = (
                     base_config.gamma_base,
-                    max(10.0, base_config.toxicity_spread_coeff * 0.85),
-                    0.62,
-                    0.85,
-                    min(base_config.max_order_qty, base_config.base_order_qty + 1),
+                    max(11.0, base_config.toxicity_spread_coeff * 0.85),
+                    0.60,
+                    0.84,
+                    base_config.base_order_qty,
                 )
-                rationale = "capture spread competitively in benign flow"
+                rationale = "capture spread competitively in benign flow without oversizing"
 
         rel = envelope.max_rel_step_delta
         gamma_clamped = _clamp_relative(g, current_config.gamma_base, rel, envelope.gamma_range)
@@ -551,6 +570,9 @@ class HybridAgenticMarketMaker:
             self._policy_tape: list[PolicyTapeEntry] = []
             self._evaluations: list[PerformanceEvaluation] = []
             self._window_pnls: list[float] = []
+            self._supervisory_latencies_ms: list[float] = []
+            self._regime_counts: dict[str, int] = {}
+            self.strategy_switches = 0
             self.rollback_count = 0
             self.veto_count = 0
             self.fallback_count = 0
@@ -583,6 +605,9 @@ class HybridAgenticMarketMaker:
 
     def supervisory_diagnostics(self) -> dict[str, Any]:
         with self._lock:
+            lats = self._supervisory_latencies_ms
+            avg_lat = (sum(lats) / len(lats)) if lats else 0.0
+            max_lat = max(lats) if lats else 0.0
             return {
                 "agent_id": self.agent_id,
                 "active_strategy": self._active_policy.strategy_name,
@@ -590,9 +615,13 @@ class HybridAgenticMarketMaker:
                 "active_gamma_base": self._active_policy.config.gamma_base,
                 "active_toxicity_coeff": self._active_policy.config.toxicity_spread_coeff,
                 "active_vpin_def": self._active_policy.config.vpin_defensive_threshold,
+                "strategy_switches": self.strategy_switches,
                 "rollback_count": self.rollback_count,
                 "veto_count": self.veto_count,
                 "fallback_count": self.fallback_count,
+                "supervisory_avg_ms": round(avg_lat, 4),
+                "supervisory_max_ms": round(max_lat, 4),
+                "regime_counts": dict(self._regime_counts),
                 "policy_tape_len": len(self._policy_tape),
                 "policy_tape": tuple(self._policy_tape),
                 "evaluations": tuple(self._evaluations),
@@ -817,9 +846,13 @@ class HybridAgenticMarketMaker:
             pnl_hist_snap = list(self._window_pnls)
             promo_dd = self._promotion_dd_baseline
             since_sw = self._windows_since_switch
+        t0 = time.perf_counter()
         _, new_policy, tape_entry, evaluation = self._run_supervisory_dag(
             telemetry, policy_snap, pnl_hist_snap, promo_dd, since_sw
         )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        with self._lock:
+            self._supervisory_latencies_ms.append(elapsed_ms)
         self._commit_supervisory_outcome(telemetry, new_policy, tape_entry, evaluation)
 
     def _consume_async_future(self) -> None:
@@ -858,9 +891,11 @@ class HybridAgenticMarketMaker:
 
             if new_policy.strategy_name != prev_strat:
                 self._windows_since_switch = 0
+                self.strategy_switches += 1
             else:
                 self._windows_since_switch += 1
 
+            self._regime_counts[tape_entry.regime] = self._regime_counts.get(tape_entry.regime, 0) + 1
             self._active_policy = new_policy
             self._policy_tape.append(tape_entry)
 
@@ -1030,13 +1065,15 @@ def default_regime_switch_schedule(steps_per_phase: int = 400) -> tuple[RegimeCo
     )
 
 
-def run_hybrid_regime_switch_benchmark(episodes: int = 4, base_seed: int = 2000) -> dict[str, dict[str, float]]:
-    """Compare HybridAgenticMarketMaker vs AdversarialMarketMaker on dynamic regime-switching schedules."""
+def _run_schedule_benchmark(
+    schedule: tuple[RegimeConfig, ...],
+    episodes: int,
+    base_seed: int,
+) -> dict[str, dict[str, float]]:
+    """Evaluate HybridAgenticMarketMaker vs static baselines on a multi-phase regime schedule."""
     from amm.strategy import AvellanedaStoikovBaseline, NaiveSymmetricMarketMaker
 
-    schedule = default_regime_switch_schedule(steps_per_phase=400)
     agg: dict[str, dict[str, list[float]]] = {}
-
     for ep in range(episodes):
         seed = base_seed + ep * 37
         hybrid = HybridAgenticMarketMaker(AgentConfig(agent_id="hybrid_agentic_mm"), review_interval=100)
@@ -1066,10 +1103,35 @@ def run_hybrid_regime_switch_benchmark(episodes: int = 4, base_seed: int = 2000)
     return summary
 
 
+def run_hybrid_regime_switch_benchmark(episodes: int = 4, base_seed: int = 2000) -> dict[str, dict[str, float]]:
+    """Compare HybridAgenticMarketMaker vs baselines on the 4-phase dynamic regime schedule."""
+    return _run_schedule_benchmark(default_regime_switch_schedule(steps_per_phase=400), episodes, base_seed)
+
+
+def run_hybrid_oos_benchmark(episodes: int = 4, base_seed: int = 3000) -> dict[str, dict[str, float]]:
+    """Compare HybridAgenticMarketMaker vs baselines across unseen randomized OOS regime shifts."""
+    oos_schedule = (
+        make_out_of_sample_regime(seed=base_seed + 50, steps=400),
+        make_out_of_sample_regime(seed=base_seed + 51, steps=400),
+        make_out_of_sample_regime(seed=base_seed + 52, steps=400),
+    )
+    return _run_schedule_benchmark(oos_schedule, episodes, base_seed)
+
+
 if __name__ == "__main__":
-    summary = run_hybrid_regime_switch_benchmark()
+    preset_summary = run_hybrid_regime_switch_benchmark()
     print("=== Hybrid Agentic vs Static Strategies (Dynamic 4-Phase Regime Schedule) ===")
-    for aid, metrics in summary.items():
+    for aid, metrics in preset_summary.items():
+        print(
+            f"{aid:<20} | MeanPnL={metrics['mean_pnl_ticks']:+8.1f} | "
+            f"StepSharpe={metrics['mean_step_sharpe']:6.2f} | "
+            f"MaxDD={metrics['mean_max_drawdown_ticks']:6.1f} | "
+            f"InvViol={int(metrics['total_invariant_violations'])}"
+        )
+
+    oos_summary = run_hybrid_oos_benchmark()
+    print("\n=== Hybrid Agentic vs Static Strategies (3-Phase Out-of-Sample Stress Schedule) ===")
+    for aid, metrics in oos_summary.items():
         print(
             f"{aid:<20} | MeanPnL={metrics['mean_pnl_ticks']:+8.1f} | "
             f"StepSharpe={metrics['mean_step_sharpe']:6.2f} | "
