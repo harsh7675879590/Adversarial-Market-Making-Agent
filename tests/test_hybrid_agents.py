@@ -461,3 +461,81 @@ def test_stage2_tightened_risk_enforcement_and_no_secret_in_traceback() -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_stage3_orchestrator_conflict_resolution_naive_mm_learning_freeze_and_decision_log(tmp_path) -> None:
+    """Verify 7-phase AgentOrchestrator, naive_mm quoting, conflict resolution, freeze_learning, and log export."""
+    import json
+    from amm.orchestrator import resolve_agent_conflicts
+    from amm.types import L2Level, L2Snapshot
+
+    # 1) Conflict resolution blocks unprotected naive_mm/pure_as_mm under high-confidence flash_crash.
+    from amm.hybrid import RegimeAssessment
+    prop = AdaptiveParameterAgent().propose(
+        WindowTelemetry(1, 1, 50, 50, 0.55, 0.70, 2.3, 0.35, 4.0, 5.0, 2.0, 0, 5, -10.0, 40.0, 5, "adversarial_mm"),
+        RegimeAssessment("flash_crash", 0.90, 0.9, "stress"),
+        AgentConfig(),
+        AgentConfig(),
+        PolicyEnvelope(),
+    )
+    from amm.hybrid import RiskSupervisionVerdict
+    verdict = RiskSupervisionVerdict(approved=True, force_halt=False, max_inventory_cap=2, max_drawdown_cap=200.0)
+    strat_resolved, prop_resolved, conflict_note = resolve_agent_conflicts(
+        assessment=RegimeAssessment("flash_crash", 0.90, 0.9, "stress"),
+        proposed_strategy="naive_mm",
+        current_strategy="adversarial_mm",
+        proposal=prop,
+        verdict=verdict,
+        base_config=AgentConfig(),
+    )
+    assert strat_resolved == "defensive_wide_mm"
+    assert prop_resolved.base_order_qty <= 2
+    assert conflict_note is not None and "blocked_naive_mm_during_flash_crash" in conflict_note
+
+    # 2) Orchestrator selects naive_mm when calm reasoner asks for it, logs structured decisions, and fires learner_hook.
+    learned_events: list[tuple[str, str]] = []
+
+    class CalmNaiveReasoner:
+        def infer(self, role: str, telemetry: WindowTelemetry, context: dict[str, Any]) -> dict[str, Any]:
+            if role == "market_analyst":
+                return {"regime": "benign", "confidence": 0.92, "toxicity_score": 0.15}
+            if role == "strategy_selector":
+                return {"strategy_name": "naive_mm", "rationale": "calm_fixed_capture"}
+            if role == "adaptive_parameter":
+                return {"gamma_base": 0.06, "toxicity_spread_coeff": 12.0, "vpin_defensive_threshold": 0.60, "vpin_halt_threshold": 0.84, "base_order_qty": 4}
+            return {"approved": True, "force_halt": False, "max_inventory_cap": 40, "max_drawdown_cap": 350.0}
+
+    cr = CalmNaiveReasoner()
+    mm = HybridAgenticMarketMaker(
+        review_interval=20,
+        analyst=MarketAnalystAgent(cr),
+        selector=StrategySelectionAgent(cr),
+        param_agent=AdaptiveParameterAgent(cr),
+        risk_supervisor=RiskSupervisorAgent(cr),
+        freeze_learning=False,
+        learner_hook=lambda prev_tel, prev_reg, prev_strat, curr_tel: learned_events.append((prev_reg, prev_strat)),
+    )
+    snap = L2Snapshot(1, (L2Level(999, 5, 1),), (L2Level(1001, 5, 1),), 1000, 0.01, 1.0)
+    for t in range(1, 45):
+        q = mm.on_step(snap, (), (), inventory=0, equity_ticks=float(t), drawdown_ticks=0.0, cancel_to_trade_ratio=1.0)
+    assert q.reason == "hybrid_naive"
+    diag = mm.supervisory_diagnostics()
+    assert len(diag["decision_log"]) == 2
+    assert len(learned_events) == 1 and learned_events[0] == ("benign", "naive_mm")
+    assert "benign:naive_mm" in diag["regime_performance"]
+
+    log_path = tmp_path / "agent_decision_log.json"
+    mm.export_decision_log(log_path)
+    loaded = json.loads(log_path.read_text(encoding="utf-8"))
+    assert len(loaded["decisions"]) == 2 and loaded["decisions"][0]["applied_strategy"] == "naive_mm"
+
+    # 3) freeze_learning=True prevents learner_hook from firing during evaluation runs.
+    frozen_events: list[str] = []
+    mm_eval = HybridAgenticMarketMaker(
+        review_interval=20,
+        freeze_learning=True,
+        learner_hook=lambda *_args: frozen_events.append("mutated"),
+    )
+    for t in range(1, 45):
+        mm_eval.on_step(snap, (), (), inventory=0, equity_ticks=0.0, drawdown_ticks=0.0, cancel_to_trade_ratio=1.0)
+    assert frozen_events == []
