@@ -97,12 +97,33 @@ def run_tournament_episode(
     check_invariants: bool = True,
 ) -> dict[str, dict]:
     """Run one deterministic episode with one or multiple competing MMs on a shared LOB."""
+    return run_regime_switching_episode(
+        strategies=strategies,
+        schedule=(regime,),
+        seed=seed,
+        market_config=market_config,
+        agent_config=agent_config,
+        check_invariants=check_invariants,
+    )
+
+
+def run_regime_switching_episode(
+    strategies: list[MarketMakerStrategy],
+    schedule: tuple[RegimeConfig, ...] | list[RegimeConfig],
+    seed: int,
+    market_config: MarketConfig | None = None,
+    agent_config: AgentConfig | None = None,
+    check_invariants: bool = True,
+) -> dict[str, dict]:
+    """Run one deterministic episode across a sequence of ordered market regimes on a shared LOB."""
     if not strategies:
         raise ValueError("strategies must not be empty")
+    if not schedule:
+        raise ValueError("schedule must not be empty")
     mcfg = market_config or MarketConfig()
     acfg = agent_config or AgentConfig()
     lob = LimitOrderBook(mcfg)
-    flow = AdversarialFlowEngine(regime, seed=seed, initial_mid_ticks=mcfg.initial_mid_ticks)
+    flow = AdversarialFlowEngine(schedule[0], seed=seed, initial_mid_ticks=mcfg.initial_mid_ticks)
 
     states: dict[str, _EpisodeState] = {}
     for strat in strategies:
@@ -124,11 +145,22 @@ def run_tournament_episode(
         )
         states[aid] = _EpisodeState(strategy=strat, guard=guard)
 
+    # Precompute cumulative phase switch steps: {switch_start_t: RegimeConfig}
+    total_steps = sum(r.steps for r in schedule)
+    phase_switches: dict[int, RegimeConfig] = {}
+    cursor = 1
+    for idx, reg in enumerate(schedule):
+        if idx > 0:
+            phase_switches[cursor] = reg
+        cursor += reg.steps
+
     recent_trades: list[Trade] = []
     # Seed initial outer book at t=0.
     flow.replenish_outer_liquidity(lob, timestamp=0)
 
-    for t in range(1, regime.steps + 1):
+    for t in range(1, total_steps + 1):
+        if t in phase_switches:
+            flow.set_regime(phase_switches[t])
         flow.step_fundamental()
         flow.replenish_outer_liquidity(lob, timestamp=t)
 
@@ -291,7 +323,7 @@ def run_tournament_episode(
             "step_sharpe": step_sharpe,
             "max_drawdown_ticks": st.max_drawdown,
             "max_abs_inventory": st.max_abs_inv,
-            "rms_inventory": math.sqrt(st.inv_sq_sum / float(max(1, regime.steps))),
+            "rms_inventory": math.sqrt(st.inv_sq_sum / float(max(1, total_steps))),
             "volume": ledger.volume_traded,
             "mean_markout_5": (st.markout_sum / st.markout_qty) if st.markout_qty > 0 else 0.0,
             "latencies_ns": st.latencies_ns,

@@ -116,6 +116,10 @@ class AdversarialFlowEngine:
         self._spoof_order_ids: list[int] = []
         self._spoof_side: Side | None = None
 
+    def set_regime(self, regime: RegimeConfig) -> None:
+        """Transition to a new market microstructure regime mid-episode."""
+        self.regime = regime
+
     def step_fundamental(self) -> float:
         """Advance latent fundamental price with diffusion, jumps, and toxic drift."""
         if self._drift_remaining <= 0 and self.rng.random() < self.regime.drift_regime_prob:
