@@ -1,6 +1,6 @@
 {
   "format": "linucb_checkpoint_v1",
-  "saved_at_utc": "2026-12-09 17:12:11 UTC",
+  "saved_at_utc": "2026-12-09 17:13:33 UTC",
   "feature_names": [
     "bias",
     "mean_vpin",
