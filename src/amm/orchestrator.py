@@ -370,9 +370,9 @@ class AgentOrchestrator:
                 assessment.regime,
                 assessment.confidence,
                 next_policy,
-                verdict.approved and accepted,
+                verdict.approved,
                 False,
-                False,
+                not accepted,
                 next_ver,
             )
             log_entry = self._build_log_entry(
