@@ -41,7 +41,7 @@ class ParsedFeedTick:
 
 
 class TournamentAdapter(ABC):
-    """Abstract interface to implement when Yubi provides the live tournament transport."""
+    """Abstract interface to implement for live market-making transport."""
 
     @abstractmethod
     def poll(self) -> dict[str, Any] | None:

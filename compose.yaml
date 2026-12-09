@@ -3,8 +3,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: yubi-amm:latest
-    container_name: yubi-amm-runner
+    image: amm-agent:latest
+    container_name: amm-agent-runner
     volumes:
       - ./reports:/app/reports
     environment:

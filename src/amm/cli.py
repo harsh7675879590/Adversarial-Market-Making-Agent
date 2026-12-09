@@ -138,6 +138,156 @@ def _compute_insights(
     return observations, recommendations
 
 
+def _load_agentic_artifacts(report_dir: Path, checkpoint_dir: Path = Path("checkpoints")) -> dict[str, object] | None:
+    """Load optional Hybrid Agentic, Bandit training, OOS, and decision log artifacts for UI rendering."""
+    bundle: dict[str, object] = {}
+    sources = {
+        "benchmark_4way": report_dir / "benchmark_4way.json",
+        "oos_evaluation": report_dir / "oos_evaluation.json",
+        "decision_log": report_dir / "agent_decision_log.json",
+        "training_metrics": checkpoint_dir / "training_metrics.json",
+    }
+    for key, src in sources.items():
+        if src.exists():
+            try:
+                bundle[key] = json.loads(src.read_text(encoding="utf-8"))
+            except Exception as exc:
+                logger.warning("Skipping unreadable artifact %s (%s)", src, exc)
+    return bundle if bundle else None
+
+
+def _render_agentic_section(agentic_data: dict[str, object] | None) -> str:
+    """Render measured 4-way, bandit training, and agent decision observability HTML panels."""
+    if not agentic_data:
+        return ""
+
+    parts: list[str] = [
+        "<section class='card' aria-label='Hybrid Agentic AI &amp; Training Observability'>",
+        "<div class='card-header'><div>",
+        "<h2>Hybrid Agentic System &amp; Training Observability</h2>",
+        "<p class='card-sub'>Actual measured execution metrics separated from supervisory agent classifications, parameter recommendations, and risk verdicts</p>",
+        "</div></div>",
+    ]
+
+    tm = agentic_data.get("training_metrics")
+    if isinstance(tm, dict):
+        status_txt = "PASSED" if tm.get("validation_passed") else "FAILED"
+        status_cls = "badge-pass" if tm.get("validation_passed") else "badge-fail"
+        val_m = tm.get("validation_metrics", {})
+        val_seeds = val_m.get("val_seeds", []) if isinstance(val_m, dict) else []
+        parts.append("<div class='insight-col' style='margin-bottom:18px;'>")
+        parts.append(
+            f"<h3>LinUCB Contextual Bandit Training &amp; Validation "
+            f"<span class='badge {status_cls}' style='margin-left:8px;'>{status_txt}</span></h3>"
+        )
+        ep_rows: list[str] = []
+        for ep in tm.get("convergence_history", []):
+            pulls = html.escape(", ".join(f"{k}:{v}" for k, v in ep.get("pull_counts", {}).items()))
+            ep_rows.append(
+                f"<tr><td>Epoch {int(ep.get('epoch', 0))}</td>"
+                f"<td class='num'>{float(ep.get('mean_train_pnl_ticks', 0.0)):+.1f}</td>"
+                f"<td class='num'>{int(ep.get('total_training_updates', 0))}</td>"
+                f"<td class='num'>{float(ep.get('theta_delta_l2', 0.0)):.4f}</td>"
+                f"<td>{pulls}</td>"
+                f"<td class='cell-audit'>{'PASS' if not ep.get('degenerate_detected') else 'DEGENERATE'}</td></tr>"
+            )
+        if ep_rows:
+            parts.append(
+                "<div class='table-wrap' style='margin-bottom:12px;'><table><thead><tr>"
+                "<th>Epoch</th><th>Mean Train PnL (Measured)</th><th>Updates</th><th>&Delta;&theta; L2</th><th>Arm Pulls</th><th>Health</th>"
+                f"</tr></thead><tbody>{''.join(ep_rows)}</tbody></table></div>"
+            )
+        if isinstance(val_m, dict) and val_m:
+            comp_items = []
+            for k in ("agentic_bandit_mm", "hybrid_rule_mm", "adversarial_mm"):
+                m = val_m.get(k)
+                if isinstance(m, dict):
+                    comp_items.append(
+                        f"{html.escape(k)}: PnL {float(m.get('mean_pnl_ticks', 0.0)):+.1f}, "
+                        f"Sharpe {float(m.get('mean_step_sharpe', 0.0)):.2f}, DD {float(m.get('mean_max_drawdown_ticks', 0.0)):.1f}"
+                    )
+            parts.append(
+                f"<div class='obs-row'><span class='obs-key'>Holdout VAL ({html.escape(str(val_seeds))})</span>"
+                f"<span class='obs-val'>{' &middot; '.join(comp_items)}</span></div>"
+            )
+        parts.append("</div>")
+
+    b4 = agentic_data.get("benchmark_4way")
+    if isinstance(b4, dict) and isinstance(b4.get("suites"), dict):
+        b4_rows: list[str] = []
+        for sname, sdata in b4["suites"].items():
+            agents = sdata.get("agents", {}) if isinstance(sdata, dict) else {}
+            for aid in ("agentic_mm", "hybrid_rule_mm", "adversarial_mm", "pure_as_mm", "naive_mm"):
+                m = agents.get(aid)
+                if not isinstance(m, dict):
+                    continue
+                is_ag = aid == "agentic_mm"
+                row_cls = "row-primary" if is_ag else ""
+                b4_rows.append(
+                    f"<tr class='{row_cls}' data-suite='{html.escape(str(sname))}'>"
+                    f"<td class='cell-regime'>{html.escape(str(sname))}</td>"
+                    f"<td class='cell-strategy'><span class='strategy-dot'></span>{html.escape(str(aid))}</td>"
+                    f"<td class='num'>{float(m.get('mean_pnl_ticks', 0.0)):+.1f} <span class='ci'>(&plusmn;{float(m.get('ci95_pnl_ticks', 0.0)):.1f})</span></td>"
+                    f"<td class='num'>{float(m.get('mean_step_sharpe', 0.0)):.2f}</td>"
+                    f"<td class='num'>{float(m.get('mean_max_drawdown_ticks', 0.0)):.1f}</td>"
+                    f"<td class='num'>{float(m.get('mean_fill_rate', 0.0))*100:.2f}%</td>"
+                    f"<td class='num'>{float(m.get('mean_maker_ratio', 0.0))*100:.1f}%</td>"
+                    f"<td class='num'>{float(m.get('mean_strategy_switches', 0.0)):.1f}</td>"
+                    f"<td class='cell-audit'><span class='badge badge-pass'>{int(m.get('invariant_violations', 0))} VIOL</span></td></tr>"
+                )
+        if b4_rows:
+            parts.append("<div class='insight-col' style='margin-bottom:18px;'>")
+            parts.append("<h3>Controlled 4-Way &amp; Hybrid Benchmark (Measured Outcomes)</h3>")
+            parts.append(
+                "<div class='table-wrap'><table><thead><tr>"
+                "<th>Suite</th><th>Agent</th><th>Mean PnL (&plusmn;95% CI)</th><th>Step Sharpe</th>"
+                "<th>Max DD</th><th>Fill Rate</th><th>Maker %</th><th>Switches</th><th>Audit</th>"
+                f"</tr></thead><tbody>{''.join(b4_rows)}</tbody></table></div></div>"
+            )
+
+    dlog = agentic_data.get("decision_log")
+    if isinstance(dlog, dict):
+        diag = dlog.get("diagnostics", {})
+        decisions = dlog.get("decisions", [])
+        if isinstance(diag, dict):
+            parts.append("<div class='insight-col' style='margin-bottom:12px;'>")
+            parts.append("<h3>Agent Decision Log &amp; Supervisory Audit</h3>")
+            parts.append(
+                f"<div class='obs-row' style='margin-bottom:10px;'><span class='obs-key'>Supervisor Summary</span>"
+                f"<span class='obs-val'>Active: {html.escape(str(diag.get('active_strategy', 'N/A')))} &middot; "
+                f"Switches: {int(diag.get('strategy_switches', 0))} &middot; Rollbacks: {int(diag.get('rollback_count', 0))} &middot; "
+                f"Vetoes: {int(diag.get('veto_count', 0))} &middot; Conflicts Resolved: {int(diag.get('conflicts_resolved', 0))} &middot; "
+                f"Avg Latency: {float(diag.get('supervisory_avg_ms', 0.0)):.3f} ms</span></div>"
+            )
+        if isinstance(decisions, list) and decisions:
+            drows: list[str] = []
+            for d in decisions[-16:]:
+                ap = d.get("applied_params", {})
+                status = "ROLLBACK" if d.get("rollback_triggered") else ("ACCEPTED" if d.get("accepted") else "REJECTED/VETO")
+                badge = "badge-pass" if d.get("accepted") and not d.get("rollback_triggered") else "badge-fail"
+                note = d.get("conflict_resolution") or d.get("rejection_reason") or d.get("risk_veto_reason") or "none"
+                drows.append(
+                    f"<tr><td class='num'>t={int(d.get('step', 0))}</td>"
+                    f"<td class='num'>{float(d.get('observed_vpin', 0.0)):.3f} / {float(d.get('observed_sigma_ticks', 0.0)):.2f}</td>"
+                    f"<td class='num'>{float(d.get('observed_window_pnl', 0.0)):+.1f} / {float(d.get('observed_drawdown_ticks', 0.0)):.1f}</td>"
+                    f"<td>{html.escape(str(d.get('analyst_regime', '')))} ({float(d.get('analyst_confidence', 0.0)):.2f})</td>"
+                    f"<td>{html.escape(str(d.get('proposed_strategy', '')))} &rarr; {html.escape(str(d.get('applied_strategy', '')))}</td>"
+                    f"<td>g={float(ap.get('gamma_base', 0.0)):.3f}, tox={float(ap.get('toxicity_spread_coeff', 0.0)):.1f}, qty={int(ap.get('base_order_qty', 0))}</td>"
+                    f"<td>{html.escape(str(note))}</td>"
+                    f"<td class='cell-audit'><span class='badge {badge}'>{status}</span></td></tr>"
+                )
+            parts.append(
+                "<div class='table-wrap'><table><thead><tr>"
+                "<th>Step</th><th>VPIN / &sigma; [Measured]</th><th>WinPnL / DD [Measured]</th>"
+                "<th>Analyst Regime [Agent]</th><th>Strategy (Prop &rarr; App)</th><th>Applied Params</th><th>Conflict / Risk Note</th><th>Verdict</th>"
+                f"</tr></thead><tbody>{''.join(drows)}</tbody></table></div>"
+            )
+            parts.append("</div>")
+
+    parts.append("</section>")
+    return "".join(parts)
+
+
 def _render_html_report(
     results: dict[str, list[AgentMetrics]],
     trace_rows: list[dict[str, float]],
@@ -145,6 +295,7 @@ def _render_html_report(
     *,
     seed: int = EVAL_BASE_SEED,
     episodes: int = 8,
+    agentic_data: dict[str, object] | None = None,
 ) -> None:
     """Write a minimal fintech HTML dashboard preserving exact benchmark metrics and trace."""
     rows_html: list[str] = []
@@ -221,6 +372,8 @@ def _render_html_report(
         "results": {r: [asdict(m) for m in ms] for r, ms in results.items()},
         "trace": trace_rows,
     }
+    if agentic_data:
+        export_payload["agentic"] = agentic_data
     export_json = _safe_inline_json(export_payload, indent=2)
     total_rows = sum(len(ms) for ms in results.values())
     inv_cls = "status-pass" if total_violations == 0 else "status-fail"
@@ -236,6 +389,7 @@ def _render_html_report(
         else ""
     )
 
+    agentic_section_html = _render_agentic_section(agentic_data)
     html_doc = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -835,6 +989,8 @@ def _render_html_report(
       </div>
     </section>
 
+    {agentic_section_html}
+
     <footer>
       <span>Configuration: Price-time priority LOB &middot; tick_size = 0.01 &middot; maker rebate = -0.5 bps &middot; taker fee = 2.0 bps &middot; Q_max = 40 &middot; drawdown halt = 350 ticks</span>
       <span>Eval seed: {seed} &middot; Trace seed: {trace_seed} &middot; Disjoint from TUNE_SEEDS (0..5)</span>
@@ -1234,6 +1390,7 @@ def main(argv: list[str] | None = None) -> int:
         html_path,
         seed=args.seed,
         episodes=args.episodes,
+        agentic_data=_load_agentic_artifacts(args.report_dir),
     )
 
     logger.info("Benchmark completed in %.2fs (invariant_violations=%d)", elapsed, total_violations)

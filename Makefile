@@ -18,10 +18,10 @@ tune:
 	uv run --frozen python benchmarks/tune.py
 
 docker-build:
-	docker build -t yubi-amm:latest .
+	docker build -t amm-agent:latest .
 
 docker-run: docker-build
-	docker run --rm -v "$(CURDIR)/reports:/app/reports" yubi-amm:latest
+	docker run --rm -v "$(CURDIR)/reports:/app/reports" amm-agent:latest
 
 clean:
 	rm -rf .pytest_cache .hypothesis dist build reports
