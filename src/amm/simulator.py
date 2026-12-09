@@ -78,6 +78,7 @@ class _EpisodeState:
     pending_markouts: deque[tuple[int, Side, int, int]] | None = None
     markout_sum: float = 0.0
     markout_qty: int = 0
+    quoted_qty: int = 0
     latencies_ns: list[int] | None = None
     invariant_violations: int = 0
 
@@ -240,10 +241,12 @@ def run_regime_switching_episode(
 
             step_trades: list[Trade] = []
             if intent.bid_ticks is not None and intent.bid_qty > 0:
+                st.quoted_qty += intent.bid_qty
                 _, tr, fills = lob.submit_order(aid, Side.BID, intent.bid_qty, intent.bid_ticks, t)
                 step_trades.extend(tr)
                 _dispatch_fills(fills, states, t)
             if intent.ask_ticks is not None and intent.ask_qty > 0:
+                st.quoted_qty += intent.ask_qty
                 _, tr, fills = lob.submit_order(aid, Side.ASK, intent.ask_qty, intent.ask_ticks, t)
                 step_trades.extend(tr)
                 _dispatch_fills(fills, states, t)
@@ -325,6 +328,19 @@ def run_regime_switching_episode(
             "max_abs_inventory": st.max_abs_inv,
             "rms_inventory": math.sqrt(st.inv_sq_sum / float(max(1, total_steps))),
             "volume": ledger.volume_traded,
+            "quoted_qty": st.quoted_qty,
+            "fill_rate": (ledger.volume_traded / float(st.quoted_qty)) if st.quoted_qty > 0 else 0.0,
+            "maker_fill_ratio": (
+                ledger.maker_fills / float(ledger.maker_fills + ledger.taker_fills)
+                if (ledger.maker_fills + ledger.taker_fills) > 0
+                else 1.0
+            ),
+            "fees_paid_ticks": ledger.fees_paid_ticks,
+            "strategy_switches": (
+                int(st.strategy.supervisory_diagnostics()["strategy_switches"])
+                if hasattr(st.strategy, "supervisory_diagnostics")
+                else 0
+            ),
             "mean_markout_5": (st.markout_sum / st.markout_qty) if st.markout_qty > 0 else 0.0,
             "latencies_ns": st.latencies_ns,
             "invariant_violations": st.invariant_violations,

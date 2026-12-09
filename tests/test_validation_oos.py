@@ -149,3 +149,12 @@ def test_untouched_oos_stress_scenarios_and_checkpoint_reproducibility() -> None
     # Evaluation MUST NOT mutate checkpoint weights or pull counts.
     assert bandit.training_steps == steps_before
     assert bandit.pull_counts == pulls_before
+
+    # Verify new additive execution quality & switch telemetry fields.
+    for aid in ("agentic_bandit_mm", "hybrid_agentic_mm", "adversarial_mm", "pure_as_mm", "naive_mm"):
+        rec = r1[aid]
+        assert 0.0 <= rec["fill_rate"] <= 1.0
+        assert 0.0 <= rec["maker_fill_ratio"] <= 1.0
+        assert isinstance(rec["quoted_qty"], int) and rec["quoted_qty"] >= rec["volume"]
+        assert math.isfinite(rec["fees_paid_ticks"])
+        assert isinstance(rec["strategy_switches"], int) and rec["strategy_switches"] >= 0
