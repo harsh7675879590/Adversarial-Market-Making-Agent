@@ -262,3 +262,60 @@ def test_calibrated_analyst_and_llm_role_reasoner_with_local_http_server(monkeyp
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_gemini_provider_auto_detection_and_rest_format() -> None:
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import json
+    import threading
+    from amm.llm_reasoner import LLMClientConfig, LLMRoleReasoner
+
+    # Auto-detects gemini provider & default Gemini model when AQ. key uses default base_url.
+    auto_cfg = LLMClientConfig(api_key="AQ.dummy-test-token-value")
+    assert auto_cfg.provider == "gemini"
+    assert auto_cfg.model == "gemini-2.5-flash"
+    assert "generativelanguage.googleapis.com" in auto_cfg.base_url
+    assert "AQ.dummy-test-token-value" not in repr(auto_cfg)
+
+    seen_headers: dict[str, str] = {}
+
+    class MockGeminiHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            seen_headers["x-goog-api-key"] = self.headers.get("x-goog-api-key", "")
+            seen_headers["path"] = self.path
+            length = int(self.headers.get("Content-Length", "0"))
+            req_body = json.loads(self.rfile.read(length).decode("utf-8"))
+            user_txt = req_body["contents"][0]["parts"][0]["text"]
+            role = json.loads(user_txt)["role"]
+            assert role == "market_analyst"
+            out = {"candidates": [{"content": {"parts": [{"text": json.dumps({"regime": "spoofing", "confidence": 0.9, "toxicity_score": 0.4, "rationale": "gemini_ok"})}]}}]}
+            raw = json.dumps(out).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = HTTPServer(("127.0.0.1", 0), MockGeminiHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        cfg = LLMClientConfig(
+            api_key="AQ.dummy-test-token-value",
+            base_url=f"http://127.0.0.1:{port}/v1beta/models",
+            model="gemini-2.5-flash",
+            provider="gemini",
+        )
+        reasoner = LLMRoleReasoner(cfg)
+        tel = WindowTelemetry(1, 1, 50, 50, 0.28, 0.35, 2.1, 0.18, 2.5, 4.9, 2.0, 0, 3, 12.0, 5.0, 6, "adversarial_mm")
+        assessment = MarketAnalystAgent(reasoner).analyze(tel)
+        assert assessment.regime == "spoofing" and assessment.confidence == 0.9
+        assert seen_headers["x-goog-api-key"] == "AQ.dummy-test-token-value"
+        assert seen_headers["path"].endswith("/gemini-2.5-flash:generateContent")
+    finally:
+        srv.shutdown()
+        srv.server_close()

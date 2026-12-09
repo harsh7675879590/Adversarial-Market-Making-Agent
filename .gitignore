@@ -9,3 +9,5 @@ build/
 *.egg-info/
 reports/
 .DS_Store
+.env
+.env.*
