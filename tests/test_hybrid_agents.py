@@ -318,3 +318,16 @@ def test_gemini_provider_auto_detection_and_rest_format() -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+    from amm.hybrid import RegimeAssessment
+    # RiskSupervisorAgent accepts max_inventory_cap=0 cleanly when force_halt=True (and null caps).
+    class HaltZeroReasoner:
+        def infer(self, role: str, telemetry: WindowTelemetry, context: dict[str, Any]) -> dict[str, Any]:
+            return {"approved": False, "force_halt": True, "max_inventory_cap": 0, "max_drawdown_cap": None}
+
+    verdict = RiskSupervisorAgent(HaltZeroReasoner()).review(
+        tel, RegimeAssessment("flash_crash", 0.9, 1.0, "halt"),
+        AdaptiveParameterAgent().propose(tel, RegimeAssessment("flash_crash", 0.9, 1.0, "x"), AgentConfig(), AgentConfig(), PolicyEnvelope()),
+        AgentConfig(), PolicyEnvelope(),
+    )
+    assert verdict.force_halt is True and verdict.approved is False and verdict.max_inventory_cap == 40

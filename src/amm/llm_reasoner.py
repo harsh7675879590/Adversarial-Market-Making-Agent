@@ -36,7 +36,9 @@ _ROLE_SCHEMAS: dict[str, str] = {
     ),
     "risk_supervisor": (
         'Return strict JSON only: {"approved": bool, "force_halt": bool, '
-        '"max_inventory_cap": int, "max_drawdown_cap": float, "veto_reason": string or null}'
+        '"max_inventory_cap": positive int >= 1 (keep <= Q_max; use force_halt=true to halt), '
+        '"max_drawdown_cap": positive float, "veto_reason": string or null}. '
+        'Only set force_halt=true on severe drawdown approaching max_drawdown_ticks.'
     ),
 }
 

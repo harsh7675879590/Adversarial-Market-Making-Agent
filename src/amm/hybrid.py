@@ -426,8 +426,10 @@ class RiskSupervisorAgent:
             raw_dd = raw.get("max_drawdown_cap")
             req_inv = base_config.max_inventory if raw_inv is None else _strict_int(raw_inv)
             req_dd = base_config.max_drawdown_ticks if raw_dd is None else _finite_float(raw_dd)
-            if req_inv is None or req_inv <= 0 or req_dd is None or req_dd <= 0:
+            if req_inv is None or req_inv < 0 or (req_inv == 0 and not force_halt) or req_dd is None or req_dd <= 0:
                 raise ValueError("Invalid risk caps from RiskSupervisorAgent")
+            if req_inv == 0 and force_halt:
+                req_inv = base_config.max_inventory
             if envelope.tighten_only_risk:
                 if req_inv > base_config.max_inventory or req_dd > base_config.max_drawdown_ticks:
                     veto_reason = "attempted_risk_relaxation_rejected"
