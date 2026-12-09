@@ -10,6 +10,7 @@ import threading
 import time
 from typing import Any, Literal
 from urllib import error as urlerror
+from urllib import parse as urlparse
 from urllib import request as urlrequest
 
 from amm.hybrid import ALLOWED_REGIMES, ALLOWED_STRATEGIES, WindowTelemetry
@@ -83,7 +84,7 @@ class LLMClientConfig:
     base_url: str = _DEFAULT_OPENAI_URL
     model: str = "gpt-4o-mini"
     provider: ProviderType | Literal["auto"] = "auto"
-    timeout_seconds: float = 5.0
+    timeout_seconds: float = 12.0
     temperature: float = 0.0
     max_tokens: int = 300
 
@@ -130,7 +131,7 @@ class LLMClientConfig:
             base_url=env_url or default_url,
             model=os.environ.get("AMM_LLM_MODEL", default_model).strip(),
             provider=prov,
-            timeout_seconds=float(os.environ.get("AMM_LLM_TIMEOUT_SEC", "5.0")),
+            timeout_seconds=float(os.environ.get("AMM_LLM_TIMEOUT_SEC", "12.0")),
         )
 
 
@@ -182,20 +183,22 @@ class LLMRoleReasoner:
 
         if self.config.provider == "gemini":
             base = self.config.base_url.rstrip("/")
-            url = base if base.endswith(":generateContent") else f"{base}/{self.config.model}:generateContent"
-            headers = {
-                "Content-Type": "application/json",
-                "x-goog-api-key": self.config.api_key,
+            endpoint = base if base.endswith(":generateContent") else f"{base}/{self.config.model}:generateContent"
+            sep = "&" if "?" in endpoint else "?"
+            url = f"{endpoint}{sep}{urlparse.urlencode({'key': self.config.api_key})}"
+            headers = {"Content-Type": "application/json"}
+            gen_cfg: dict[str, Any] = {
+                "temperature": self.config.temperature,
+                "maxOutputTokens": self.config.max_tokens,
+                "responseMimeType": "application/json",
             }
+            if "2.5" in self.config.model:
+                gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
             body = json.dumps(
                 {
                     "systemInstruction": {"parts": [{"text": system_prompt}]},
                     "contents": [{"role": "user", "parts": [{"text": user_payload}]}],
-                    "generationConfig": {
-                        "temperature": self.config.temperature,
-                        "maxOutputTokens": self.config.max_tokens,
-                        "responseMimeType": "application/json",
-                    },
+                    "generationConfig": gen_cfg,
                 }
             ).encode("utf-8")
         else:

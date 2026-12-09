@@ -314,8 +314,7 @@ def test_gemini_provider_auto_detection_and_rest_format() -> None:
         tel = WindowTelemetry(1, 1, 50, 50, 0.28, 0.35, 2.1, 0.18, 2.5, 4.9, 2.0, 0, 3, 12.0, 5.0, 6, "adversarial_mm")
         assessment = MarketAnalystAgent(reasoner).analyze(tel)
         assert assessment.regime == "spoofing" and assessment.confidence == 0.9
-        assert seen_headers["x-goog-api-key"] == "AQ.dummy-test-token-value"
-        assert seen_headers["path"].endswith("/gemini-2.5-flash:generateContent")
+        assert "/gemini-2.5-flash:generateContent?key=AQ.dummy-test-token-value" in seen_headers["path"]
     finally:
         srv.shutdown()
         srv.server_close()
