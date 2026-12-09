@@ -137,6 +137,27 @@ class LLMClientConfig:
         )
 
 
+def _numeric_telemetry_dict(telemetry: WindowTelemetry) -> dict[str, Any]:
+    return {
+        "window_index": telemetry.window_index,
+        "start_step": telemetry.start_step,
+        "end_step": telemetry.end_step,
+        "mean_vpin": round(telemetry.mean_vpin, 4),
+        "max_vpin": round(telemetry.max_vpin, 4),
+        "mean_sigma_ticks": round(telemetry.mean_sigma_ticks, 4),
+        "mean_abs_ofi": round(telemetry.mean_abs_ofi, 4),
+        "mean_adverse_markout": round(telemetry.mean_adverse_markout, 4),
+        "mean_c2t": round(telemetry.mean_c2t, 4),
+        "mean_spread_ticks": round(telemetry.mean_spread_ticks, 3),
+        "end_inventory": telemetry.end_inventory,
+        "max_abs_inventory": telemetry.max_abs_inventory,
+        "window_pnl_ticks": round(telemetry.window_pnl_ticks, 2),
+        "drawdown_ticks": round(telemetry.drawdown_ticks, 2),
+        "fills_count": telemetry.fills_count,
+        "active_strategy": telemetry.active_strategy,
+    }
+
+
 class LLMRoleReasoner:
     """Thread-safe REST RoleReasoner supporting Gemini native REST and OpenAI-compatible gateways."""
 
@@ -156,33 +177,15 @@ class LLMRoleReasoner:
                 "avg_latency_ms": round(avg_ms, 2),
             }
 
-    def infer(self, role: str, telemetry: WindowTelemetry, context: dict[str, Any]) -> dict[str, Any]:
-        """Call the configured LLM endpoint with numeric-only telemetry and return validated JSON dict."""
-        schema_hint = _ROLE_SCHEMAS.get(role)
-        if schema_hint is None:
-            raise ValueError(f"Unsupported supervisory role: {role!r}")
-
-        numeric_telemetry = {
-            "window_index": telemetry.window_index,
-            "start_step": telemetry.start_step,
-            "end_step": telemetry.end_step,
-            "mean_vpin": round(telemetry.mean_vpin, 4),
-            "max_vpin": round(telemetry.max_vpin, 4),
-            "mean_sigma_ticks": round(telemetry.mean_sigma_ticks, 4),
-            "mean_abs_ofi": round(telemetry.mean_abs_ofi, 4),
-            "mean_adverse_markout": round(telemetry.mean_adverse_markout, 4),
-            "mean_c2t": round(telemetry.mean_c2t, 4),
-            "mean_spread_ticks": round(telemetry.mean_spread_ticks, 3),
-            "end_inventory": telemetry.end_inventory,
-            "max_abs_inventory": telemetry.max_abs_inventory,
-            "window_pnl_ticks": round(telemetry.window_pnl_ticks, 2),
-            "drawdown_ticks": round(telemetry.drawdown_ticks, 2),
-            "fills_count": telemetry.fills_count,
-            "active_strategy": telemetry.active_strategy,
-        }
-        system_prompt = f"You are the {role} supervisory agent for a quantitative market maker. {schema_hint}"
-        user_payload = json.dumps({"role": role, "telemetry": numeric_telemetry, "context": context}, sort_keys=True)
-
+    def _post_completion(
+        self,
+        *,
+        role_label: str,
+        system_prompt: str,
+        user_payload: str,
+        max_tokens: int | None = None,
+    ) -> dict[str, Any]:
+        tok_limit = max_tokens or self.config.max_tokens
         if self.config.provider == "gemini":
             base = self.config.base_url.rstrip("/")
             endpoint = base if base.endswith(":generateContent") else f"{base}/{self.config.model}:generateContent"
@@ -191,7 +194,7 @@ class LLMRoleReasoner:
             headers = {"Content-Type": "application/json"}
             gen_cfg: dict[str, Any] = {
                 "temperature": self.config.temperature,
-                "maxOutputTokens": self.config.max_tokens,
+                "maxOutputTokens": tok_limit,
                 "responseMimeType": "application/json",
             }
             if "2.5" in self.config.model:
@@ -213,7 +216,7 @@ class LLMRoleReasoner:
                 {
                     "model": self.config.model,
                     "temperature": self.config.temperature,
-                    "max_tokens": self.config.max_tokens,
+                    "max_tokens": tok_limit,
                     "messages": [
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_payload},
@@ -238,11 +241,65 @@ class LLMRoleReasoner:
                 self.total_calls += 1
                 self.failed_calls += 1
                 self.total_latency_ms += elapsed_ms
-            logger.warning("LLM inference failed for role=%s provider=%s (%s)", role, self.config.provider, type(exc).__name__)
-            raise RuntimeError(f"LLM inference failed for role={role}") from exc
+            logger.warning("LLM inference failed for role=%s provider=%s (%s)", role_label, self.config.provider, type(exc).__name__)
+            raise RuntimeError(f"LLM inference failed for role={role_label}") from exc
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         with self._lock:
             self.total_calls += 1
             self.total_latency_ms += elapsed_ms
         return result
+
+    def infer(self, role: str, telemetry: WindowTelemetry, context: dict[str, Any]) -> dict[str, Any]:
+        """Call the configured LLM endpoint with numeric-only telemetry and return validated JSON dict."""
+        schema_hint = _ROLE_SCHEMAS.get(role)
+        if schema_hint is None:
+            raise ValueError(f"Unsupported supervisory role: {role!r}")
+        system_prompt = f"You are the {role} supervisory agent for a quantitative market maker. {schema_hint}"
+        user_payload = json.dumps({"role": role, "telemetry": _numeric_telemetry_dict(telemetry), "context": context}, sort_keys=True)
+        return self._post_completion(role_label=role, system_prompt=system_prompt, user_payload=user_payload)
+
+
+class BatchedLLMSupervisor:
+    """Single-roundtrip RoleReasoner querying all 4 supervisory roles in one JSON call per window."""
+
+    def __init__(self, reasoner: LLMRoleReasoner, *, max_tokens: int = 650) -> None:
+        self._reasoner = reasoner
+        self._max_tokens = max_tokens
+        self._lock = threading.Lock()
+        self._cache: dict[tuple[int, str], dict[str, Any]] = {}
+
+    def infer(self, role: str, telemetry: WindowTelemetry, context: dict[str, Any]) -> dict[str, Any]:
+        if role not in _ROLE_SCHEMAS:
+            raise ValueError(f"Unsupported supervisory role: {role!r}")
+        cache_key = (telemetry.window_index, telemetry.telemetry_hash())
+        with self._lock:
+            cached = self._cache.get(cache_key)
+        if cached is None:
+            system_prompt = (
+                "You coordinate four specialized quantitative market-making supervisory agents. "
+                "Return ONE strict JSON object with top-level keys "
+                '"market_analyst", "strategy_selector", "adaptive_parameter", and "risk_supervisor":\n'
+                f'- "market_analyst": {_ROLE_SCHEMAS["market_analyst"]}\n'
+                f'- "strategy_selector": {_ROLE_SCHEMAS["strategy_selector"]}\n'
+                f'- "adaptive_parameter": {_ROLE_SCHEMAS["adaptive_parameter"]}\n'
+                f'- "risk_supervisor": {_ROLE_SCHEMAS["risk_supervisor"]}'
+            )
+            user_payload = json.dumps({"telemetry": _numeric_telemetry_dict(telemetry), "context": context}, sort_keys=True)
+            bundle = self._reasoner._post_completion(
+                role_label="batched_supervisor",
+                system_prompt=system_prompt,
+                user_payload=user_payload,
+                max_tokens=self._max_tokens,
+            )
+            if not all(isinstance(bundle.get(r), dict) for r in _ROLE_SCHEMAS):
+                raise ValueError("Batched LLM response missing required role objects")
+            with self._lock:
+                if len(self._cache) >= 16:
+                    self._cache.pop(next(iter(self._cache)))
+                self._cache[cache_key] = bundle
+                cached = bundle
+        sub = cached.get(role)
+        if not isinstance(sub, dict):
+            raise ValueError(f"Missing sub-object for role={role!r}")
+        return sub

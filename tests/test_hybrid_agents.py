@@ -331,3 +331,66 @@ def test_gemini_provider_auto_detection_and_rest_format() -> None:
         AgentConfig(), PolicyEnvelope(),
     )
     assert verdict.force_halt is True and verdict.approved is False and verdict.max_inventory_cap == 40
+
+
+def test_batched_llm_supervisor_makes_one_http_call_per_window() -> None:
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import json
+    import threading
+    from amm.llm_reasoner import BatchedLLMSupervisor, LLMClientConfig, LLMRoleReasoner
+
+    http_calls = {"count": 0}
+
+    class MockBatchedHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            http_calls["count"] += 1
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            bundle = {
+                "market_analyst": {"regime": "toxic_informed", "confidence": 0.88, "toxicity_score": 0.72, "rationale": "batch"},
+                "strategy_selector": {"strategy_name": "adversarial_mm", "rationale": "batch"},
+                "adaptive_parameter": {
+                    "gamma_base": 0.075, "toxicity_spread_coeff": 16.5,
+                    "vpin_defensive_threshold": 0.54, "vpin_halt_threshold": 0.80,
+                    "base_order_qty": 3, "rationale": "batch",
+                },
+                "risk_supervisor": {"approved": True, "force_halt": False, "max_inventory_cap": 36, "max_drawdown_cap": 320.0, "veto_reason": None},
+            }
+            payload = json.dumps({"candidates": [{"content": {"parts": [{"text": json.dumps(bundle)}]}}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    srv = HTTPServer(("127.0.0.1", 0), MockBatchedHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        reasoner = LLMRoleReasoner(
+            LLMClientConfig(
+                api_key="AQ.dummy-test-token-value",
+                base_url=f"http://127.0.0.1:{port}/v1beta/models",
+                provider="gemini",
+            )
+        )
+        batched = BatchedLLMSupervisor(reasoner)
+        mm = HybridAgenticMarketMaker(
+            review_interval=25,
+            analyst=MarketAnalystAgent(batched),
+            selector=StrategySelectionAgent(batched),
+            param_agent=AdaptiveParameterAgent(batched),
+            risk_supervisor=RiskSupervisorAgent(batched),
+        )
+        res = run_tournament_episode([mm], regime=PRESET_REGIMES["toxic_informed"].__class__(name="batch_ok", steps=60), seed=3500)
+        assert res["hybrid_agentic_mm"]["invariant_violations"] == 0
+        diag = mm.supervisory_diagnostics()
+        assert diag["policy_tape_len"] == 2 and diag["fallback_count"] == 0
+        assert http_calls["count"] == 2  # 2 windows => 2 HTTP calls instead of 8!
+    finally:
+        srv.shutdown()
+        srv.server_close()
