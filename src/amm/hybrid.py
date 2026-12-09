@@ -17,11 +17,13 @@ import hashlib
 import json
 import logging
 import math
+from pathlib import Path
 import threading
 import time
 from typing import Any, Callable, Protocol
 
 from amm.adversaries import PRESET_REGIMES, RegimeConfig, make_out_of_sample_regime
+from amm.orchestrator import AgentDecisionLogEntry, AgentOrchestrator
 from amm.risk import RiskGuard
 from amm.simulator import run_regime_switching_episode, run_tournament_episode
 from amm.strategy import AdversarialMarketMaker
@@ -30,7 +32,7 @@ from amm.types import AgentConfig, Fill, L2Snapshot, QuoteIntent, Trade
 
 logger = logging.getLogger(__name__)
 
-ALLOWED_STRATEGIES = ("adversarial_mm", "defensive_wide_mm", "pure_as_mm")
+ALLOWED_STRATEGIES = ("adversarial_mm", "defensive_wide_mm", "pure_as_mm", "naive_mm")
 ALLOWED_REGIMES = ("benign", "toxic_informed", "flash_crash", "spoofing")
 
 
@@ -269,12 +271,19 @@ class StrategySelectionAgent:
         current_strategy: str,
         windows_since_switch: int,
         envelope: PolicyEnvelope,
+        *,
+        regime_perf: dict[str, dict[str, float | int]] | None = None,
     ) -> StrategySelection:
         if self._reasoner is not None:
             raw = self._reasoner.infer(
                 "strategy_selector",
                 telemetry,
-                {"regime": assessment.regime, "confidence": assessment.confidence, "current_strategy": current_strategy},
+                {
+                    "regime": assessment.regime,
+                    "confidence": assessment.confidence,
+                    "current_strategy": current_strategy,
+                    "regime_perf": regime_perf or {},
+                },
             )
             if isinstance(raw, dict) and raw.get("strategy_name") in ALLOWED_STRATEGIES:
                 target = str(raw["strategy_name"])
@@ -292,12 +301,18 @@ class StrategySelectionAgent:
         elif assessment.regime in ("toxic_informed", "spoofing"):
             target = "adversarial_mm"
         else:
-            # Keep toxicity-aware quoting unless flow is distinctly ultra-calm with high confidence.
-            target = (
-                "pure_as_mm"
-                if (telemetry.mean_vpin < 0.20 and telemetry.mean_sigma_ticks < 1.1 and assessment.confidence >= 0.80)
-                else "adversarial_mm"
-            )
+            # In confirmed ultra-calm benign markets, allow fixed-spread naive_mm or pure_as_mm when warranted.
+            if telemetry.mean_vpin < 0.18 and telemetry.mean_sigma_ticks < 0.70 and assessment.confidence >= 0.80:
+                target = "naive_mm"
+            elif telemetry.mean_vpin < 0.20 and telemetry.mean_sigma_ticks < 1.10 and assessment.confidence >= 0.80:
+                target = "pure_as_mm"
+            else:
+                target = "adversarial_mm"
+            # Override with regime history if an approved strategy already has strong positive empirical track record.
+            if regime_perf and len(regime_perf) >= 2:
+                best_strat = max(regime_perf.items(), key=lambda kv: float(kv[1]["mean_pnl_ticks"]))[0]
+                if best_strat in ALLOWED_STRATEGIES and float(regime_perf[best_strat]["mean_pnl_ticks"]) > 0:
+                    target = best_strat
 
         if target != current_strategy and (
             windows_since_switch < envelope.strategy_cooldown_windows
@@ -536,6 +551,9 @@ class HybridAgenticMarketMaker:
         param_agent: AdaptiveParameterAgent | None = None,
         perf_agent: PerformanceEvaluationAgent | None = None,
         shadow_validator: Callable[[AgentConfig], bool] | None = None,
+        freeze_learning: bool = False,
+        learner_hook: Callable[[Any, str, str, Any], None] | None = None,
+        supervisory_timeout_ms: float = 15_000.0,
     ) -> None:
         if review_interval < 10:
             raise ValueError(f"review_interval must be >= 10, got {review_interval}")
@@ -554,6 +572,22 @@ class HybridAgenticMarketMaker:
         self.param_agent = param_agent or AdaptiveParameterAgent()
         self.perf_agent = perf_agent or PerformanceEvaluationAgent()
         self._shadow_validator = shadow_validator or _shadow_validate_config
+        self.orchestrator = AgentOrchestrator(
+            base_config=self.base_config,
+            envelope=self.envelope,
+            analyst=self.analyst,
+            selector=self.selector,
+            param_agent=self.param_agent,
+            risk_supervisor=self.risk_supervisor,
+            perf_agent=self.perf_agent,
+            shadow_validate=self.shadow_validate,
+            shadow_validator=self._shadow_validator,
+            supervisory_timeout_ms=supervisory_timeout_ms,
+            freeze_learning=freeze_learning,
+            learner_hook=learner_hook,
+            make_active_policy=ActivePolicy,
+            make_tape_entry=PolicyTapeEntry,
+        )
 
         self._lock = threading.RLock()
         self._executor: ThreadPoolExecutor | None = (
@@ -561,7 +595,7 @@ class HybridAgenticMarketMaker:
             if async_supervision and not replay_tape
             else None
         )
-        self._pending_future: Future[tuple[WindowTelemetry, ActivePolicy, PolicyTapeEntry, PerformanceEvaluation, float]] | None = None
+        self._pending_future: Future[tuple[WindowTelemetry, ActivePolicy, PolicyTapeEntry, PerformanceEvaluation, AgentDecisionLogEntry, float]] | None = None
         self.reset()
 
     @property
@@ -585,6 +619,7 @@ class HybridAgenticMarketMaker:
             self._promotion_dd_baseline: float | None = None
 
             self._policy_tape: list[PolicyTapeEntry] = []
+            self._decision_log: list[AgentDecisionLogEntry] = []
             self._evaluations: list[PerformanceEvaluation] = []
             self._window_pnls: list[float] = []
             self._supervisory_latencies_ms: list[float] = []
@@ -593,6 +628,8 @@ class HybridAgenticMarketMaker:
             self.rollback_count = 0
             self.veto_count = 0
             self.fallback_count = 0
+            self.conflicts_resolved = 0
+            self.orchestrator.reset()
             self._reset_window_accumulators(start_equity=0.0, start_step=1)
 
     def close(self) -> None:
@@ -636,13 +673,32 @@ class HybridAgenticMarketMaker:
                 "rollback_count": self.rollback_count,
                 "veto_count": self.veto_count,
                 "fallback_count": self.fallback_count,
+                "conflicts_resolved": self.conflicts_resolved,
                 "supervisory_avg_ms": round(avg_lat, 4),
                 "supervisory_max_ms": round(max_lat, 4),
                 "regime_counts": dict(self._regime_counts),
+                "regime_performance": self.orchestrator.regime_tracker.snapshot(),
                 "policy_tape_len": len(self._policy_tape),
                 "policy_tape": tuple(self._policy_tape),
+                "decision_log": tuple(self._decision_log),
                 "evaluations": tuple(self._evaluations),
             }
+
+    def export_decision_log(self, out_path: Path) -> None:
+        """Persist structured orchestration decision log atomically as JSON."""
+        from amm.cli import _atomic_write_text
+
+        with self._lock:
+            payload = {
+                "agent_id": self.agent_id,
+                "diagnostics": {
+                    k: v
+                    for k, v in self.supervisory_diagnostics().items()
+                    if k not in ("policy_tape", "decision_log", "evaluations")
+                },
+                "decisions": [entry.to_dict() for entry in self._decision_log],
+            }
+        _atomic_write_text(out_path, json.dumps(payload, indent=2))
 
     def on_step(
         self,
@@ -735,6 +791,19 @@ class HybridAgenticMarketMaker:
             ret = max(-25.0, min(25.0, mid - self._as_prev_mid))
             self._as_sigma_sq = 0.88 * self._as_sigma_sq + 0.12 * (ret * ret)
         self._as_prev_mid = mid
+
+        if policy.strategy_name == "naive_mm":
+            half_sp = max(2, int(round(cfg.min_half_spread_ticks)))
+            bid_ticks = max(1, int(math.floor(mid - half_sp)))
+            ask_ticks = max(bid_ticks + 1, int(math.ceil(mid + half_sp)))
+            return QuoteIntent(
+                bid_ticks=bid_ticks,
+                bid_qty=cfg.base_order_qty,
+                ask_ticks=ask_ticks,
+                ask_qty=cfg.base_order_qty,
+                reason="hybrid_naive",
+                telemetry=AdversarialMarketMaker._telemetry(sig, mid, float(half_sp), float(half_sp)),
+            )
 
         if policy.strategy_name == "pure_as_mm":
             gamma = cfg.gamma_base
@@ -874,12 +943,12 @@ class HybridAgenticMarketMaker:
             pnl_hist_snap = list(self._window_pnls)
             promo_dd = self._promotion_dd_baseline
             since_sw = self._windows_since_switch
-        telemetry, new_policy, tape_entry, evaluation, elapsed_ms = self._timed_supervisory_dag(
+        telemetry, new_policy, tape_entry, evaluation, log_entry, elapsed_ms = self._timed_supervisory_dag(
             telemetry, policy_snap, pnl_hist_snap, promo_dd, since_sw
         )
         with self._lock:
             self._supervisory_latencies_ms.append(elapsed_ms)
-        self._commit_supervisory_outcome(telemetry, new_policy, tape_entry, evaluation)
+        self._commit_supervisory_outcome(telemetry, new_policy, tape_entry, evaluation, log_entry)
 
     def _timed_supervisory_dag(
         self,
@@ -888,13 +957,17 @@ class HybridAgenticMarketMaker:
         pnl_history: list[float],
         promotion_dd_baseline: float | None,
         windows_since_switch: int,
-    ) -> tuple[WindowTelemetry, ActivePolicy, PolicyTapeEntry, PerformanceEvaluation, float]:
+    ) -> tuple[WindowTelemetry, ActivePolicy, PolicyTapeEntry, PerformanceEvaluation, AgentDecisionLogEntry, float]:
         t0 = time.perf_counter()
-        res = self._run_supervisory_dag(
-            telemetry, current_policy, pnl_history, promotion_dd_baseline, windows_since_switch
+        telemetry_out, new_policy, tape_entry, evaluation, log_entry = self.orchestrator.run_cycle(
+            telemetry=telemetry,
+            current_policy=current_policy,
+            pnl_history=pnl_history,
+            promotion_dd_baseline=promotion_dd_baseline,
+            windows_since_switch=windows_since_switch,
         )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        return (*res, elapsed_ms)
+        return telemetry_out, new_policy, tape_entry, evaluation, log_entry, elapsed_ms
 
     def _consume_async_future(self) -> None:
         fut = self._pending_future
@@ -902,10 +975,10 @@ class HybridAgenticMarketMaker:
         if fut is None:
             return
         try:
-            telemetry, new_policy, tape_entry, evaluation, elapsed_ms = fut.result()
+            telemetry, new_policy, tape_entry, evaluation, log_entry, elapsed_ms = fut.result()
             with self._lock:
                 self._supervisory_latencies_ms.append(elapsed_ms)
-            self._commit_supervisory_outcome(telemetry, new_policy, tape_entry, evaluation)
+            self._commit_supervisory_outcome(telemetry, new_policy, tape_entry, evaluation, log_entry)
         except Exception:
             logger.exception("Async supervisory cycle failed; keeping existing policy")
             with self._lock:
@@ -917,11 +990,15 @@ class HybridAgenticMarketMaker:
         new_policy: ActivePolicy,
         tape_entry: PolicyTapeEntry,
         evaluation: PerformanceEvaluation,
+        log_entry: AgentDecisionLogEntry,
     ) -> None:
         with self._lock:
             prev_strat = self._active_policy.strategy_name
             self._window_pnls.append(telemetry.window_pnl_ticks)
             self._evaluations.append(evaluation)
+            self._decision_log.append(log_entry)
+            if log_entry.conflict_resolution:
+                self.conflicts_resolved += 1
             if tape_entry.fallback_used:
                 self.fallback_count += 1
             if not tape_entry.risk_approved:
@@ -1120,6 +1197,9 @@ class HybridAgenticMarketMaker:
                 policy_version=entry.policy_version,
             )
             self._policy_tape.append(entry)
+
+
+AgenticMarketMaker = HybridAgenticMarketMaker
 
 
 def default_regime_switch_schedule(steps_per_phase: int = 400) -> tuple[RegimeConfig, ...]:
