@@ -144,7 +144,7 @@ class ExchangeVenueAdapter(TournamentAdapter):
 
 cfg = AgentConfig(agent_id="mm_prod_candidate", max_inventory=40, max_drawdown_ticks=350.0)
 bandit = LinUCBStrategyBandit.load_checkpoint(Path("checkpoints/contextual_bandit.json"))
-strategy = AgenticMarketMaker(config=cfg, bandit=bandit, freeze_learning=True, async_supervision=True)
+strategy = AgenticMarketMaker(base_config=cfg, bandit=bandit, freeze_learning=True, async_supervision=True)
 
 runner = AgentRunner(adapter=ExchangeVenueAdapter(), strategy=strategy, config=cfg)
 # Call runner.step() in your event loop; call runner.shutdown() on SIGTERM to pull resting quotes.
