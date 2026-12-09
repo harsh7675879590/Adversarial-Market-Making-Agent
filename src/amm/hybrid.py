@@ -261,8 +261,9 @@ class MarketAnalystAgent:
 class StrategySelectionAgent:
     """Selects among registered quoting engines with anti-whipsaw hysteresis."""
 
-    def __init__(self, reasoner: RoleReasoner | None = None) -> None:
+    def __init__(self, reasoner: RoleReasoner | None = None, bandit: Any | None = None) -> None:
         self._reasoner = reasoner
+        self._bandit = bandit
 
     def select(
         self,
@@ -273,6 +274,7 @@ class StrategySelectionAgent:
         envelope: PolicyEnvelope,
         *,
         regime_perf: dict[str, dict[str, float | int]] | None = None,
+        explore: bool = False,
     ) -> StrategySelection:
         if self._reasoner is not None:
             raw = self._reasoner.infer(
@@ -295,6 +297,17 @@ class StrategySelectionAgent:
                     return StrategySelection(current_strategy, "hysteresis_hold")
                 return StrategySelection(target, rationale)
             raise ValueError("Invalid StrategySelectionAgent payload from reasoner")
+
+        if self._bandit is not None:
+            decision = self._bandit.select_arm(telemetry, explore=explore)
+            target = decision.arm if decision.arm in ALLOWED_STRATEGIES else "adversarial_mm"
+            rationale = f"bandit:{target}(ucb={decision.ucb_score:.3f},exp={decision.expected_reward:.3f})"
+            if target != current_strategy and (
+                windows_since_switch < envelope.strategy_cooldown_windows
+                or assessment.confidence < envelope.min_switch_confidence
+            ):
+                return StrategySelection(current_strategy, "hysteresis_hold")
+            return StrategySelection(target, rationale)
 
         if assessment.regime == "flash_crash":
             target = "defensive_wide_mm"
@@ -554,6 +567,7 @@ class HybridAgenticMarketMaker:
         freeze_learning: bool = False,
         learner_hook: Callable[[Any, str, str, Any], None] | None = None,
         supervisory_timeout_ms: float = 15_000.0,
+        bandit: Any | None = None,
     ) -> None:
         if review_interval < 10:
             raise ValueError(f"review_interval must be >= 10, got {review_interval}")
@@ -566,12 +580,30 @@ class HybridAgenticMarketMaker:
             {entry.step: entry for entry in replay_tape} if replay_tape else {}
         )
 
+        self.bandit = bandit
         self.analyst = analyst or MarketAnalystAgent()
-        self.selector = selector or StrategySelectionAgent()
+        self.selector = selector or StrategySelectionAgent(bandit=bandit)
         self.risk_supervisor = risk_supervisor or RiskSupervisorAgent()
         self.param_agent = param_agent or AdaptiveParameterAgent()
         self.perf_agent = perf_agent or PerformanceEvaluationAgent()
         self._shadow_validator = shadow_validator or _shadow_validate_config
+
+        if learner_hook is None and bandit is not None and not freeze_learning:
+            from amm.bandit import compute_risk_adjusted_reward
+
+            def _bandit_learner(prev_tel: Any, _prev_regime: str, prev_strat: str, curr_tel: Any) -> None:
+                reward = compute_risk_adjusted_reward(
+                    window_pnl_ticks=curr_tel.window_pnl_ticks,
+                    drawdown_ticks=curr_tel.drawdown_ticks,
+                    prev_drawdown_ticks=prev_tel.drawdown_ticks,
+                    mean_adverse_markout=curr_tel.mean_adverse_markout,
+                    end_inventory=curr_tel.end_inventory,
+                    reward_scale=bandit.config.reward_scale,
+                )
+                bandit.update(prev_tel, prev_strat, reward)
+
+            learner_hook = _bandit_learner
+
         self.orchestrator = AgentOrchestrator(
             base_config=self.base_config,
             envelope=self.envelope,

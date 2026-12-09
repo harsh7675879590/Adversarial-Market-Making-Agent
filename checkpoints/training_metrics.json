@@ -1,0 +1,118 @@
+{
+  "training_config": {
+    "epochs": 3,
+    "steps_per_phase": 250,
+    "review_interval": 50,
+    "alpha": 0.65,
+    "seed": 42,
+    "train_seeds": [
+      100,
+      101,
+      102,
+      103,
+      104,
+      105,
+      106,
+      107
+    ],
+    "val_seeds": [
+      500,
+      501,
+      502,
+      503
+    ],
+    "eval_base_seed_untouched": 1000
+  },
+  "convergence_history": [
+    {
+      "epoch": 1,
+      "mean_train_pnl_ticks": 148.96,
+      "total_training_updates": 152,
+      "theta_delta_l2": 3.0423,
+      "pull_counts": {
+        "adversarial_mm": 19,
+        "defensive_wide_mm": 131,
+        "pure_as_mm": 1,
+        "naive_mm": 1
+      },
+      "mean_rewards_by_arm": {
+        "adversarial_mm": -0.3264,
+        "defensive_wide_mm": 0.1545,
+        "pure_as_mm": -4.7296,
+        "naive_mm": -2.1904
+      },
+      "train_invariant_violations": 0,
+      "degenerate_detected": false,
+      "degenerate_reason": null
+    },
+    {
+      "epoch": 2,
+      "mean_train_pnl_ticks": 235.16,
+      "total_training_updates": 304,
+      "theta_delta_l2": 0.4276,
+      "pull_counts": {
+        "adversarial_mm": 27,
+        "defensive_wide_mm": 275,
+        "pure_as_mm": 1,
+        "naive_mm": 1
+      },
+      "mean_rewards_by_arm": {
+        "adversarial_mm": -0.2907,
+        "defensive_wide_mm": 0.1932,
+        "pure_as_mm": -4.7296,
+        "naive_mm": -2.1904
+      },
+      "train_invariant_violations": 0,
+      "degenerate_detected": false,
+      "degenerate_reason": null
+    },
+    {
+      "epoch": 3,
+      "mean_train_pnl_ticks": 404.04,
+      "total_training_updates": 456,
+      "theta_delta_l2": 0.6515,
+      "pull_counts": {
+        "adversarial_mm": 51,
+        "defensive_wide_mm": 403,
+        "pure_as_mm": 1,
+        "naive_mm": 1
+      },
+      "mean_rewards_by_arm": {
+        "adversarial_mm": -0.2484,
+        "defensive_wide_mm": 0.2856,
+        "pure_as_mm": -4.7296,
+        "naive_mm": -2.1904
+      },
+      "train_invariant_violations": 0,
+      "degenerate_detected": false,
+      "degenerate_reason": null
+    }
+  ],
+  "validation_metrics": {
+    "val_seeds": [
+      500,
+      501,
+      502,
+      503
+    ],
+    "invariant_violations": 0,
+    "agentic_bandit_mm": {
+      "mean_pnl_ticks": 100.63,
+      "mean_step_sharpe": 1.096,
+      "mean_max_drawdown_ticks": 87.28
+    },
+    "hybrid_rule_mm": {
+      "mean_pnl_ticks": 26.57,
+      "mean_step_sharpe": 0.012,
+      "mean_max_drawdown_ticks": 144.16
+    },
+    "adversarial_mm": {
+      "mean_pnl_ticks": 86.62,
+      "mean_step_sharpe": 0.453,
+      "mean_max_drawdown_ticks": 168.01
+    }
+  },
+  "degenerate_detected": false,
+  "degenerate_reason": null,
+  "validation_passed": true
+}

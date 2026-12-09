@@ -301,6 +301,7 @@ class AgentOrchestrator:
                 windows_since_switch,
                 self.envelope,
                 regime_perf=regime_perf,
+                explore=not self.freeze_learning,
             )
             proposal = self.param_agent.propose(
                 telemetry, assessment, current_policy.config, self.base_config, self.envelope
