@@ -197,7 +197,13 @@ def _finite_float(val: Any) -> float | None:
 
 
 def _strict_int(val: Any) -> int | None:
-    return val if isinstance(val, int) and not isinstance(val, bool) else None
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float) and math.isfinite(val) and val.is_integer():
+        return int(val)
+    return None
 
 
 def _clamp_relative(candidate: float, current: float, max_rel: float, bounds: tuple[float, float]) -> float:
@@ -405,14 +411,21 @@ class RiskSupervisorAgent:
             raw = self._reasoner.infer(
                 "risk_supervisor",
                 telemetry,
-                {"regime": assessment.regime, "drawdown_ticks": telemetry.drawdown_ticks, "q_max": base_config.max_inventory},
+                {
+                    "regime": assessment.regime,
+                    "drawdown_ticks": telemetry.drawdown_ticks,
+                    "q_max": base_config.max_inventory,
+                    "max_drawdown_ticks": base_config.max_drawdown_ticks,
+                },
             )
             if not isinstance(raw, dict) or not isinstance(raw.get("approved", True), bool):
                 raise ValueError("Invalid RiskSupervisorAgent payload from reasoner")
             approved = bool(raw.get("approved", True))
             force_halt = bool(raw.get("force_halt", False))
-            req_inv = _strict_int(raw.get("max_inventory_cap", base_config.max_inventory))
-            req_dd = _finite_float(raw.get("max_drawdown_cap", base_config.max_drawdown_ticks))
+            raw_inv = raw.get("max_inventory_cap")
+            raw_dd = raw.get("max_drawdown_cap")
+            req_inv = base_config.max_inventory if raw_inv is None else _strict_int(raw_inv)
+            req_dd = base_config.max_drawdown_ticks if raw_dd is None else _finite_float(raw_dd)
             if req_inv is None or req_inv <= 0 or req_dd is None or req_dd <= 0:
                 raise ValueError("Invalid risk caps from RiskSupervisorAgent")
             if envelope.tighten_only_risk:
